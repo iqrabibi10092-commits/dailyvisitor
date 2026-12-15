@@ -2,11 +2,14 @@ import 'package:flutter/material.dart';
 
 import '../../models/provider_customer_model.dart';
 import '../../services/api_service.dart';
+import '../../services/app_clock_service.dart';
 import '../../services/global.dart';
 import '../../widgets/attendance_status_badge.dart';
 import '../../widgets/monthly_delivery_history_section.dart';
 import '../../widgets/profile_avatar.dart';
+import '../../widgets/rating_dialog.dart';
 import '../../widgets/text_input_dialog.dart';
+import '../../widgets/user_reputation_sheet.dart';
 
 typedef ProviderServiceDetailsApiGet = Future<dynamic> Function(
   String endpoint, {
@@ -47,6 +50,7 @@ class _ProviderCustomerServiceDetailsScreenState
   bool _isSubmitting = false;
   late String _todayAttendanceStatus;
   Map<String, dynamic>? _todayAttendance;
+  List<Map<String, dynamic>> _requestAttendances = [];
   bool _isMarkingComplete = false;
 
   @override
@@ -67,7 +71,7 @@ class _ProviderCustomerServiceDetailsScreenState
   Future<void> _markDeliveryComplete() async {
     final userId = currentUser?.userId;
     if (userId == null || _isMarkingComplete) return;
-    final now = DateTime.now();
+    final now = AppClockService.instance.now;
     final deliveryDate = widget.service.todayDate ??
         '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
 
@@ -112,13 +116,13 @@ class _ProviderCustomerServiceDetailsScreenState
   Future<void> _refreshStatus() async {
     final userId = currentUser?.userId;
     if (userId == null) return;
+    final getter = widget.apiGet ??
+        (endpoint, {queryParameters, headers}) => ApiService.get(
+              endpoint,
+              queryParameters: queryParameters,
+              headers: headers,
+            );
     try {
-      final getter = widget.apiGet ??
-          (endpoint, {queryParameters, headers}) => ApiService.get(
-                endpoint,
-                queryParameters: queryParameters,
-                headers: headers,
-              );
       final res = await getter(
         '/api/subscriptions/${widget.service.requestId}/termination-status',
         headers: {'x-user-id': '$userId'},
@@ -142,6 +146,25 @@ class _ProviderCustomerServiceDetailsScreenState
     } catch (_) {
       // Preserve initial card data cleanly when offline/mocked
     }
+
+    try {
+      final attRes = await getter(
+        '/api/attendance/request/${widget.service.requestId}',
+        headers: {'x-user-id': '$userId'},
+      );
+      if (!mounted) return;
+      if (attRes is Map && attRes['attendances'] is List) {
+        final list = (attRes['attendances'] as List)
+            .whereType<Map>()
+            .map((m) => Map<String, dynamic>.from(m))
+            .toList();
+        setState(() {
+          _requestAttendances = list;
+        });
+      }
+    } catch (_) {
+      // Preserve initial card data cleanly when offline/mocked
+    }
   }
 
   void _showMessage(String msg) {
@@ -152,7 +175,7 @@ class _ProviderCustomerServiceDetailsScreenState
   }
 
   Future<void> _openRequestUnsubscribeDialog() async {
-    final reason = await TextInputDialog.show(
+    final resultMap = await TextInputDialog.showWithOptionalComment(
       context: context,
       title: 'Request Unsubscribe',
       description:
@@ -168,6 +191,8 @@ class _ProviderCustomerServiceDetailsScreenState
       fieldKey: const Key('provider_termination_reason_field'),
       confirmKey: const Key('provider_confirm_unsubscribe_button'),
     );
+    final reason = resultMap?['reason'];
+    final comment = resultMap?['comment'];
     if (reason == null || reason.isEmpty || !mounted) return;
 
     final userId = currentUser?.userId;
@@ -183,7 +208,11 @@ class _ProviderCustomerServiceDetailsScreenState
               ApiService.post(endpoint, body: body, headers: headers);
       final res = await poster(
         '/api/subscriptions/${widget.service.requestId}/terminate-request',
-        body: {'user_id': userId, 'reason': reason},
+        body: {
+          'user_id': userId,
+          'reason': reason,
+          'comment': ?comment,
+        },
         headers: {'x-user-id': '$userId'},
       );
       if (!mounted) return;
@@ -515,6 +544,120 @@ class _ProviderCustomerServiceDetailsScreenState
                       ),
                     ),
                   ],
+                  if (_requestAttendances.any((a) =>
+                      a['attendance_status'] == 'Confirmed' ||
+                      a['attendance_status'] == 'Auto-confirmed')) ...[
+                    const SizedBox(height: 10),
+                    const Text(
+                      'Completed Deliveries — Rate Resident',
+                      style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(height: 6),
+                    ..._requestAttendances
+                        .where((a) =>
+                            a['attendance_status'] == 'Confirmed' ||
+                            a['attendance_status'] == 'Auto-confirmed')
+                        .map((att) {
+                      final attId = int.tryParse(att['attendance_id']?.toString() ?? '');
+                      if (attId == null) return const SizedBox.shrink();
+                      final myRating = att['my_rating'] is Map
+                          ? Map<String, dynamic>.from(att['my_rating'] as Map)
+                          : null;
+                      final dDate = (att['delivery_date'] ?? '').toString();
+                      return Padding(
+                        padding: const EdgeInsets.only(bottom: 6),
+                        child: OutlinedButton.icon(
+                          key: Key('rate_resident_btn_$attId'),
+                          onPressed: () async {
+                            final saved = await showRatingDialog(
+                              context,
+                              attendanceId: attId,
+                              targetName: widget.service.residentName,
+                              targetRoleLabel: 'Resident',
+                              existingRating: myRating,
+                            );
+                            if (saved != null && mounted) {
+                              _refreshStatus();
+                            }
+                          },
+                          icon: Icon(
+                            myRating != null ? Icons.edit : Icons.star_rate_rounded,
+                            color: Colors.amber.shade800,
+                            size: 18,
+                          ),
+                          label: Text(
+                            myRating != null
+                                ? '$dDate • Edit Rating (★ ${myRating['stars']})'
+                                : '$dDate • Rate Resident',
+                          ),
+                        ),
+                      );
+                    }),
+                  ] else if ((_todayAttendanceStatus == 'Confirmed' ||
+                          _todayAttendanceStatus == 'Auto-confirmed') &&
+                      _todayAttendance?['attendance_id'] != null) ...[
+                    const SizedBox(height: 10),
+                    Builder(builder: (context) {
+                      final attId = int.parse(
+                        _todayAttendance!['attendance_id'].toString(),
+                      );
+                      final myRating = _todayAttendance?['my_rating'] is Map
+                          ? Map<String, dynamic>.from(
+                              _todayAttendance!['my_rating'] as Map,
+                            )
+                          : null;
+                      return SizedBox(
+                        width: double.infinity,
+                        child: OutlinedButton.icon(
+                          key: Key('rate_resident_btn_$attId'),
+                          onPressed: () async {
+                            final saved = await showRatingDialog(
+                              context,
+                              attendanceId: attId,
+                              targetName: widget.service.residentName,
+                              targetRoleLabel: 'Resident',
+                              existingRating: myRating,
+                            );
+                            if (saved != null && mounted) {
+                              setState(() {
+                                _todayAttendance = {
+                                  ...(_todayAttendance ?? {}),
+                                  'my_rating': saved,
+                                };
+                              });
+                              _refreshStatus();
+                            }
+                          },
+                          icon: Icon(
+                            myRating != null ? Icons.edit : Icons.star_rate_rounded,
+                            color: Colors.amber.shade800,
+                            size: 18,
+                          ),
+                          label: Text(
+                            myRating != null
+                                ? 'Edit Resident Rating (★ ${myRating['stars']})'
+                                : 'Rate Resident',
+                          ),
+                        ),
+                      );
+                    }),
+                  ],
+                  const SizedBox(height: 8),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton.icon(
+                      onPressed: () => showUserReputationSheet(
+                        context,
+                        userId: widget.service.residentId,
+                        userName: widget.service.residentName,
+                        userImage: widget.service.residentImage,
+                        roleLabel: 'Resident',
+                        apiGet: widget.apiGet,
+                      ),
+                      icon: const Icon(Icons.reviews_outlined, size: 17),
+                      label: const Text('View Resident Reputation & Feedback'),
+                    ),
+                  ),
                 ],
               ),
             ),

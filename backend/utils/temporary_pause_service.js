@@ -1,4 +1,5 @@
 const { sql } = require("../db");
+const { getCachedClockSnapshot } = require("./app_clock_service");
 const { getLifecycleInfo } = require("../routes/subscription_termination");
 const { isDateScheduledForRequest, parseSelectedDaysSafe } = require("./attendance_service");
 
@@ -35,12 +36,7 @@ const MAX_MATERIALIZED_DATE_EXPANSION = 180;
 let schemaPromise = null;
 
 function getAppTodayDateString() {
-    return new Intl.DateTimeFormat("en-CA", {
-        timeZone: "Asia/Karachi",
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit",
-    }).format(new Date());
+    return getCachedClockSnapshot().app_date;
 }
 
 function isValidYmd(str) {

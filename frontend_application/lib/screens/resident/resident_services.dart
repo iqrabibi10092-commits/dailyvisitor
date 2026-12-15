@@ -125,7 +125,13 @@ class _ResidentServicesState extends State<ResidentServices> {
           : '';
       if (st == 'Paused' || termStatus == 'Pending') {
         pendingUnsubscribeList.add(s);
-      } else if (st == 'Ended' || st == 'Rejected' || st == 'Cancelled') {
+      } else if (st == 'Ended' ||
+          st == 'Expired' ||
+          st == 'Rejected' ||
+          st == 'Cancelled' ||
+          s['is_ended'] == true ||
+          s['is_expired'] == true ||
+          s['provider_is_active'] == false) {
         endedList.add(s);
       } else {
         activeList.add(s);

@@ -95,6 +95,7 @@ function formatTerminationRecord(row) {
         recipient_role: row.recipient_role,
         recipient_name: row.recipient_name || null,
         reason: row.reason,
+        comment: row.comment || null,
         status: row.status,
         paused_from_date: formatSqlDate(row.paused_from_date),
         created_at: row.created_at ? new Date(row.created_at).toISOString() : null,
@@ -165,6 +166,8 @@ router.post("/:requestId/terminate-request", async (req, res) => {
     const rawUserId = req.headers["x-user-id"] || req.body.user_id || req.body.resident_id || req.body.provider_user_id;
     const currentUserId = parseInt(rawUserId, 10);
     const cleanReason = (req.body.reason || "").toString().trim();
+    const rawComment = req.body.comment != null ? req.body.comment.toString().trim() : "";
+    const cleanComment = rawComment.length > 0 ? rawComment : null;
 
     if (!requestId || isNaN(requestId)) {
         return res.status(400).json({ success: false, message: "Valid subscription request_id is required." });
@@ -177,6 +180,9 @@ router.post("/:requestId/terminate-request", async (req, res) => {
     }
     if (cleanReason.length > 500) {
         return res.status(400).json({ success: false, message: "Termination reason cannot exceed 500 characters." });
+    }
+    if (cleanComment && cleanComment.length > 1000) {
+        return res.status(400).json({ success: false, message: "Termination comment cannot exceed 1000 characters." });
     }
 
     const pool = await poolPromise;
@@ -297,17 +303,18 @@ router.post("/:requestId/terminate-request", async (req, res) => {
             .input("recipient_user_id", sql.Int, recipientUserId)
             .input("recipient_role", sql.NVarChar(20), recipientRole)
             .input("reason", sql.NVarChar(500), cleanReason)
+            .input("comment", sql.NVarChar(1000), cleanComment)
             .input("paused_from_date", sql.Date, pausedFromDate)
             .query(`
                 INSERT INTO SubscriptionTerminationRequests (
                     request_id, initiator_user_id, initiator_role,
-                    recipient_user_id, recipient_role, reason,
+                    recipient_user_id, recipient_role, reason, comment,
                     status, paused_from_date, created_at
                 )
                 OUTPUT INSERTED.*
                 VALUES (
                     @request_id, @initiator_user_id, @initiator_role,
-                    @recipient_user_id, @recipient_role, @reason,
+                    @recipient_user_id, @recipient_role, @reason, @comment,
                     'Pending', @paused_from_date, SYSDATETIME()
                 )
             `);

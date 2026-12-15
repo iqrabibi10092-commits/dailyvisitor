@@ -5,6 +5,7 @@ import '../../services/global.dart';
 import '../../services/service_schedule_helper.dart';
 import '../../widgets/attendance_status_badge.dart';
 import '../../widgets/delivery_confirmation_card.dart';
+import '../../widgets/rating_dialog.dart';
 import '../../widgets/monthly_delivery_history_section.dart';
 import '../../widgets/profile_avatar.dart';
 import '../../widgets/text_input_dialog.dart';
@@ -276,7 +277,7 @@ class _ResidentServiceDetailsState extends State<ResidentServiceDetails> {
   }
 
   Future<void> _openUnsubscribeDialog(int requestId) async {
-    final submittedReason = await TextInputDialog.show(
+    final resultMap = await TextInputDialog.showWithOptionalComment(
       context: context,
       title: 'Request Unsubscribe',
       description:
@@ -292,6 +293,8 @@ class _ResidentServiceDetailsState extends State<ResidentServiceDetails> {
       fieldKey: const Key('termination_reason_field'),
       confirmKey: const Key('confirm_unsubscribe_button'),
     );
+    final submittedReason = resultMap?['reason'];
+    final submittedComment = resultMap?['comment'];
     if (submittedReason == null || submittedReason.isEmpty || !mounted) return;
 
     final residentId = currentUser?.userId;
@@ -305,7 +308,11 @@ class _ResidentServiceDetailsState extends State<ResidentServiceDetails> {
       final poster = widget.apiPost ?? ApiService.post;
       final result = await poster(
         '/api/subscriptions/$requestId/terminate-request',
-        body: {'user_id': residentId, 'reason': submittedReason},
+        body: {
+          'user_id': residentId,
+          'reason': submittedReason,
+          'comment': ?submittedComment,
+        },
         headers: {'x-user-id': residentId.toString()},
       );
       if (!mounted) return;
@@ -591,17 +598,59 @@ class _ResidentServiceDetailsState extends State<ResidentServiceDetails> {
                 ),
               ),
               const SizedBox(height: 10),
-              ..._serviceAttendances.take(5).map((att) {
+              ..._serviceAttendances.map((att) {
                 final key = '${att['request_id']}_${att['delivery_date']}';
-                return DeliveryConfirmationCard(
-                  attendance: att,
-                  isBusy: _confirmingAttendanceKeys.contains(key),
-                  onRespond: (delivered, {reason}) =>
-                      _respondToServiceAttendance(
-                    att,
-                    delivered,
-                    reason: reason,
-                  ),
+                final attStatus = (att['attendance_status'] ?? '').toString();
+                final attId = int.tryParse(att['attendance_id']?.toString() ?? '');
+                final canRate = attId != null &&
+                    (attStatus == 'Confirmed' || attStatus == 'Auto-confirmed');
+                final myRating = att['my_rating'] is Map
+                    ? Map<String, dynamic>.from(att['my_rating'] as Map)
+                    : null;
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    DeliveryConfirmationCard(
+                      attendance: att,
+                      isBusy: _confirmingAttendanceKeys.contains(key),
+                      onRespond: (delivered, {reason}) =>
+                          _respondToServiceAttendance(
+                        att,
+                        delivered,
+                        reason: reason,
+                      ),
+                    ),
+                    if (canRate)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 10),
+                        child: OutlinedButton.icon(
+                          key: Key('rate_provider_btn_$attId'),
+                          onPressed: () async {
+                            final saved = await showRatingDialog(
+                              context,
+                              attendanceId: attId,
+                              targetName:
+                                  att['provider_name']?.toString() ?? 'Provider',
+                              targetRoleLabel: 'Provider',
+                              existingRating: myRating,
+                            );
+                            if (saved != null && mounted) {
+                              _loadServiceAttendances();
+                            }
+                          },
+                          icon: Icon(
+                            myRating != null ? Icons.edit : Icons.star_rate_rounded,
+                            color: Colors.amber.shade800,
+                            size: 18,
+                          ),
+                          label: Text(
+                            myRating != null
+                                ? 'Edit Rating (★ ${myRating['stars']})'
+                                : 'Rate Provider',
+                          ),
+                        ),
+                      ),
+                  ],
                 );
               }),
               const SizedBox(height: 14),

@@ -379,5 +379,102 @@ void main() {
       expect(find.text('2'), findsNothing);
       expect(find.text('0'), findsNothing);
     });
+
+    testWidgets('ProviderNotifications renders multi-date Extra request with independent Accept/Reject actions', (tester) async {
+      currentUser = UserModel(
+        userId: 2023,
+        userName: 'zain',
+        userEmail: 'zain@example.test',
+        userPassword: '',
+        role: 'PROVIDER',
+      );
+
+      String date1Status = 'Pending';
+      String date2Status = 'Pending';
+      String groupStatus = 'Pending';
+      final postCalls = <Map<String, dynamic>>[];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ProviderNotifications(
+            apiGet: (endpoint, {queryParameters, headers}) async {
+              return {
+                'success': true,
+                'notifications': [
+                  {
+                    'notification_id': 9901,
+                    'request_id': 701,
+                    'notification_type': 'RequestPending',
+                    'type': 'request',
+                    'title': 'New Extra Service Request',
+                    'message': 'Resident requested 2 extra Milk date(s):',
+                    'is_read': false,
+                    'request_status': 'Pending',
+                    'request_kind': 'Extra',
+                    'extra_group_status': groupStatus,
+                    'service_name': 'Milk',
+                    'sender_name': 'Ali',
+                    'selected_dates': [
+                      {
+                        'date': '2026-12-20',
+                        'day_name': 'Sunday',
+                        'quantity': 2,
+                        'status': date1Status,
+                      },
+                      {
+                        'date': '2026-12-23',
+                        'day_name': 'Wednesday',
+                        'quantity': 1,
+                        'status': date2Status,
+                      },
+                    ],
+                  },
+                ],
+              };
+            },
+            apiPost: (endpoint, {body, headers}) async {
+              postCalls.add({'endpoint': endpoint, 'body': body});
+              if (endpoint.endsWith('/accept') && body?['date'] == '2026-12-20') {
+                date1Status = 'Accepted';
+                groupStatus = 'Partially Processed';
+              } else if (endpoint.endsWith('/reject') && body?['date'] == '2026-12-23') {
+                date2Status = 'Rejected';
+                groupStatus = 'Fully Processed';
+              }
+              return {'success': true, 'message': 'Updated'};
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Requested Extra Dates (2)'), findsOneWidget);
+      expect(find.text('Sunday – 20 December 2026 • Qty: 2'), findsOneWidget);
+      expect(find.text('Wednesday – 23 December 2026 • Qty: 1'), findsOneWidget);
+      expect(find.text('Accept'), findsNWidgets(2));
+      expect(find.text('Reject'), findsNWidgets(2));
+
+      await tester.tap(find.text('Accept').first);
+      await tester.pumpAndSettle();
+
+      expect(postCalls.length, 1);
+      expect(postCalls.first['endpoint'], '/api/resident/requests/701/accept');
+      expect(postCalls.first['body']['date'], '2026-12-20');
+      expect(find.text('Partially Processed'), findsOneWidget);
+      expect(find.text('Accepted'), findsOneWidget);
+      expect(find.text('Accept'), findsOneWidget);
+      expect(find.text('Reject'), findsOneWidget);
+
+      await tester.tap(find.text('Reject').first);
+      await tester.pumpAndSettle();
+
+      expect(postCalls.length, 2);
+      expect(postCalls[1]['endpoint'], '/api/resident/requests/701/reject');
+      expect(postCalls[1]['body']['date'], '2026-12-23');
+      expect(find.text('Fully Processed'), findsOneWidget);
+      expect(find.text('Rejected'), findsOneWidget);
+      expect(find.text('Accept'), findsNothing);
+      expect(find.text('Reject'), findsNothing);
+    });
   });
 }

@@ -4,6 +4,7 @@ import 'package:latlong2/latlong.dart';
 
 import '../../models/provider_customer_model.dart';
 import '../../services/api_service.dart';
+import '../../services/app_clock_service.dart';
 import '../../services/global.dart';
 import '../../services/map_search_service.dart';
 import '../../widgets/attendance_status_badge.dart';
@@ -66,7 +67,7 @@ class _ProviderCustomersScreenState extends State<ProviderCustomersScreen> {
       return;
     }
 
-    final now = DateTime.now();
+    final now = AppClockService.instance.now;
     final deliveryDate = service.todayDate ??
         '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
 

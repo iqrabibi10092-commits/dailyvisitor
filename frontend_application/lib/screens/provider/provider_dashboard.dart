@@ -3,6 +3,7 @@ import 'package:frontend_application/screens/provider/provider_shift_settings.da
 
 import '../../models/provider_visit_model.dart';
 import '../../services/api_service.dart';
+import '../../services/app_clock_service.dart';
 import '../../services/global.dart';
 import '../../services/provider_tracking_service.dart';
 import '../../services/service_schedule_helper.dart';
@@ -17,6 +18,7 @@ import 'provider_i_am_here.dart';
 import '../common/alternative_service_screen.dart';
 import '../common/profile_screen.dart';
 import '../login_screen.dart';
+import '../../widgets/app_clock_chip.dart';
 import '../../widgets/profile_avatar.dart';
 import '../../widgets/text_input_dialog.dart';
 
@@ -61,12 +63,26 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
   @override
   void initState() {
     super.initState();
+    AppClockService.instance.clockVersionNotifier.addListener(_onAppClockChanged);
     loadLocationStatus();
     loadTodayVisits();
     loadUnreadNotificationCount();
     if (currentUser?.role == "PROVIDER" && currentUser?.userId != null) {
       ProviderTrackingService.instance.startTrackingForProvider(currentUser!.userId!);
     }
+  }
+
+  @override
+  void dispose() {
+    AppClockService.instance.clockVersionNotifier.removeListener(_onAppClockChanged);
+    super.dispose();
+  }
+
+  void _onAppClockChanged() {
+    if (!mounted) return;
+    loadTodayVisits();
+    loadUnreadNotificationCount();
+    setState(() {});
   }
 
   Future<void> loadUnreadNotificationCount() async {
@@ -282,8 +298,8 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
   // OPEN MY CUSTOMERS
   // ============================================================
 
-  void openMyCustomers() {
-    Navigator.push(
+  Future<void> openMyCustomers() async {
+    await Navigator.push(
       context,
       MaterialPageRoute(
         builder: (context) => ProviderCustomersScreen(
@@ -291,19 +307,25 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
         ),
       ),
     );
+    if (mounted) {
+      await loadTodayVisits();
+    }
   }
 
   // ============================================================
   // OPEN PAYMENT + CALENDAR
   // ============================================================
 
-  void openPaymentCalendar() {
-    Navigator.push(
+  Future<void> openPaymentCalendar() async {
+    await Navigator.push(
       context,
       MaterialPageRoute(
         builder: (context) => ProviderPayment(serviceType: widget.serviceType),
       ),
     );
+    if (mounted) {
+      await loadTodayVisits();
+    }
   }
 
   // ============================================================
@@ -334,7 +356,10 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
       MaterialPageRoute(builder: (context) => const ProviderNotifications()),
     );
     if (mounted) {
-      await loadUnreadNotificationCount();
+      await Future.wait([
+        loadUnreadNotificationCount(),
+        loadTodayVisits(),
+      ]);
     }
   }
 
@@ -488,6 +513,10 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
             crossAxisAlignment: CrossAxisAlignment.start,
 
             children: [
+              AppClockChip(
+                onLightBackground: true,
+                onClockUpdated: _onAppClockChanged,
+              ),
               // ====================================================
               // WELCOME, PROFILE AVATAR & I AM HERE HEADER
               // ====================================================
@@ -1014,7 +1043,12 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
       );
     }
 
-    if (todayVisits.isEmpty) {
+    final activeTodayVisits = todayVisits.where((v) {
+      final st = v.status.trim().toLowerCase();
+      return !v.isCompleted && st != 'completed' && st != 'cancelled';
+    }).toList();
+
+    if (activeTodayVisits.isEmpty) {
       return Card(
         elevation: 1,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
@@ -1062,14 +1096,14 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
       );
     }
 
-    final morningVisits = todayVisits.where((v) {
+    final morningVisits = activeTodayVisits.where((v) {
       final norm = ServiceScheduleHelper.normalizeShiftName(v.shift).toLowerCase();
       return norm == 'morning' || norm.isEmpty || (norm != 'afternoon' && norm != 'evening');
     }).toList();
-    final afternoonVisits = todayVisits.where((v) {
+    final afternoonVisits = activeTodayVisits.where((v) {
       return ServiceScheduleHelper.normalizeShiftName(v.shift).toLowerCase() == 'afternoon';
     }).toList();
-    final eveningVisits = todayVisits.where((v) {
+    final eveningVisits = activeTodayVisits.where((v) {
       return ServiceScheduleHelper.normalizeShiftName(v.shift).toLowerCase() == 'evening';
     }).toList();
 

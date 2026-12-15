@@ -13,6 +13,9 @@ class TextInputDialog extends StatefulWidget {
   final int? maxLength;
   final Key? fieldKey;
   final Key? confirmKey;
+  final String? secondaryLabelText;
+  final String? secondaryHintText;
+  final int? secondaryMaxLength;
 
   const TextInputDialog({
     Key? key,
@@ -28,6 +31,9 @@ class TextInputDialog extends StatefulWidget {
     this.maxLength,
     this.fieldKey,
     this.confirmKey,
+    this.secondaryLabelText,
+    this.secondaryHintText,
+    this.secondaryMaxLength,
   }) : super(key: key);
 
   static Future<String?> show({
@@ -64,23 +70,66 @@ class TextInputDialog extends StatefulWidget {
     );
   }
 
+  static Future<Map<String, String?>?> showWithOptionalComment({
+    required BuildContext context,
+    required String title,
+    String? description,
+    String? labelText,
+    String? hintText,
+    String secondaryLabelText = 'Explanatory comment (optional)',
+    String secondaryHintText = 'Add any additional context...',
+    String confirmText = 'Confirm',
+    Color? confirmColor,
+    int maxLines = 3,
+    bool autofocus = false,
+    int minLength = 1,
+    int? maxLength,
+    int secondaryMaxLength = 1000,
+    Key? fieldKey,
+    Key? confirmKey,
+  }) {
+    return showDialog<Map<String, String?>>(
+      context: context,
+      builder: (context) => TextInputDialog(
+        title: title,
+        description: description,
+        labelText: labelText,
+        hintText: hintText,
+        secondaryLabelText: secondaryLabelText,
+        secondaryHintText: secondaryHintText,
+        secondaryMaxLength: secondaryMaxLength,
+        confirmText: confirmText,
+        confirmColor: confirmColor,
+        maxLines: maxLines,
+        autofocus: autofocus,
+        minLength: minLength,
+        maxLength: maxLength,
+        fieldKey: fieldKey,
+        confirmKey: confirmKey,
+      ),
+    );
+  }
+
   @override
   State<TextInputDialog> createState() => _TextInputDialogState();
 }
 
 class _TextInputDialogState extends State<TextInputDialog> {
   late final TextEditingController _controller;
+  late final TextEditingController _secondaryController;
   String? _errorText;
 
   @override
   void initState() {
     super.initState();
     _controller = TextEditingController();
+    _secondaryController = TextEditingController();
   }
 
   @override
   void dispose() {
     _controller.dispose();
+    _secondaryController.dispose();
     super.dispose();
   }
 
@@ -91,6 +140,14 @@ class _TextInputDialogState extends State<TextInputDialog> {
         _errorText = widget.minLength > 1
             ? 'Please enter at least ${widget.minLength} characters.'
             : 'Please enter a value.';
+      });
+      return;
+    }
+    if (widget.secondaryLabelText != null) {
+      final comment = _secondaryController.text.trim();
+      Navigator.of(context).pop(<String, String?>{
+        'reason': text,
+        'comment': comment.isEmpty ? null : comment,
       });
       return;
     }
@@ -127,6 +184,19 @@ class _TextInputDialogState extends State<TextInputDialog> {
               ),
               onSubmitted: (_) => _submit(),
             ),
+            if (widget.secondaryLabelText != null) ...[
+              const SizedBox(height: 12),
+              TextField(
+                controller: _secondaryController,
+                maxLines: 2,
+                maxLength: widget.secondaryMaxLength,
+                decoration: InputDecoration(
+                  labelText: widget.secondaryLabelText,
+                  hintText: widget.secondaryHintText,
+                  border: const OutlineInputBorder(),
+                ),
+              ),
+            ],
           ],
         ),
       ),

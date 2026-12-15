@@ -170,4 +170,63 @@ void main() {
     expect(callCount, 2);
     expect(find.text('No visits scheduled for today'), findsOneWidget);
   });
+
+  testWidgets(
+      'ProviderDashboard removes completed Alternate Provider delivery from active Today\'s Schedule',
+      (WidgetTester tester) async {
+    currentUser = UserModel(
+      userId: 88,
+      userName: 'AltProviderB',
+      userEmail: 'altb@test.com',
+      userPassword: 'password123',
+      role: 'PROVIDER',
+      serviceName: 'Milk',
+      contactNo: '03000000000',
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ProviderDashboard(
+          providerName: 'AltProviderB',
+          serviceType: 'Milk',
+          apiGet: (endpoint, {queryParameters}) async {
+            return {'location': null};
+          },
+          visitsApiGet: (endpoint, {queryParameters}) async {
+            return {
+              'success': true,
+              'service_date': '2026-12-13',
+              'weekday': 'Sunday',
+              'active_visits_count': 0,
+              'visits': [
+                {
+                  'visit_id': 501,
+                  'request_id': 501,
+                  'resident_id': 12,
+                  'client_name': 'Resident A',
+                  'service': 'Fresh Milk',
+                  'service_name': 'Milk',
+                  'quantity': '2 Litre',
+                  'service_date': '2026-12-13',
+                  'date': '2026-12-13',
+                  'time': '06:00',
+                  'to_time': '10:00',
+                  'shift': 'Morning',
+                  'status': 'Completed',
+                  'visit_status': 'Completed',
+                  'is_completed': true,
+                  'is_alternative_provider': true,
+                },
+              ],
+            };
+          },
+        ),
+      ),
+    );
+
+    await tester.pumpAndSettle();
+
+    expect(find.text('No visits scheduled for today'), findsOneWidget);
+    expect(find.text('Resident A'), findsNothing);
+  });
 }

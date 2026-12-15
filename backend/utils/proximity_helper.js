@@ -5,6 +5,9 @@ const {
     filterDayShiftsByProviderConfig
 } = require("./shift_validation");
 const { shouldSkipDeliveryForLifecycle } = require("../routes/subscription_termination");
+const { getCachedClockSnapshot } = require("./app_clock_service");
+const { resolveAlternateAssignmentForDate } = require("./alternate_assignment_helper");
+const { getOneTimeScheduledDate, isOneTimeSubscription } = require("./one_time_subscription_helper");
 
 const NEAR_RADIUS_METERS = 500;
 const EXIT_RADIUS_METERS = 530; // 30m hysteresis outside 500m radius
@@ -32,22 +35,24 @@ function calculateDistanceMeters(lat1, lon1, lat2, lon2) {
     return Math.round(earthRadiusMeters * c);
 }
 
-function getPakistanDateString(date = new Date()) {
+function getPakistanDateString(date = null) {
+    const target = date || new Date(getCachedClockSnapshot().effective_app_utc_ms);
     return new Intl.DateTimeFormat("en-CA", {
         timeZone: "Asia/Karachi",
         year: "numeric",
         month: "2-digit",
         day: "2-digit"
-    }).format(date);
+    }).format(target);
 }
 
-function getPakistanTimeString(date = new Date()) {
+function getPakistanTimeString(date = null) {
+    const target = date || new Date(getCachedClockSnapshot().effective_app_utc_ms);
     return new Intl.DateTimeFormat("en-GB", {
         timeZone: "Asia/Karachi",
         hour: "2-digit",
         minute: "2-digit",
         hour12: false
-    }).format(date);
+    }).format(target);
 }
 
 function getDayNameFromDateString(dateStr) {
@@ -140,6 +145,13 @@ function resolveTodayShiftWindowsForSubscription({
 
     if (shouldSkipDeliveryForLifecycle(parsed, todayDateStr, v)) {
         return { eligible: false, reason: "Subscription paused or ended", shifts: [] };
+    }
+
+    if (isOneTimeSubscription(parsed)) {
+        const oneTimeDate = getOneTimeScheduledDate(parsed, row.start_date);
+        if (oneTimeDate && todayDateStr !== oneTimeDate) {
+            return { eligible: false, reason: "One-time delivery date mismatch", shifts: [] };
+        }
     }
 
     // Determine provider responsibility (handles Alternative Provider reassignment)
@@ -278,10 +290,11 @@ async function evaluateProximityAndNotify({
     lat,
     lon,
     trackGeofenceState = false,
-    now = new Date()
+    now = null
 }) {
-    const todayPakistanDate = getPakistanDateString(now);
-    const currentTimeStr = getPakistanTimeString(now);
+    const effectiveNow = now || new Date(getCachedClockSnapshot().effective_app_utc_ms);
+    const todayPakistanDate = getPakistanDateString(effectiveNow);
+    const currentTimeStr = getPakistanTimeString(effectiveNow);
     const todayDayName = getDayNameFromDateString(todayPakistanDate);
 
     // Fetch all ServiceProviders.provider_id values owned by this provider user
@@ -492,6 +505,19 @@ async function evaluateProximityAndNotify({
             continue;
         }
 
+        const altProxInfo = resolveAlternateAssignmentForDate(
+            parsed,
+            todayPakistanDate,
+            resRow.resident_id,
+            resRow.provider_user_id
+        );
+        let proxRecipientUserId = resRow.resident_id;
+        if (altProxInfo.has_alternate_recipient && altProxInfo.alternate_recipient_user_id) {
+            proxRecipientUserId = altProxInfo.alternate_recipient_user_id;
+        } else if (altProxInfo.is_resident_shared_away && altProxInfo.alternate_provider_user_id === providerUserId) {
+            proxRecipientUserId = null;
+        }
+
         const distMeters = calculateDistanceMeters(
             lat,
             lon,
@@ -556,70 +582,72 @@ async function evaluateProximityAndNotify({
             }
 
             // Duplicate prevention: at most ONE Service Is Near notification per (resident, provider, request_id, service_date)
-            const dupNearNotif = await pool.request()
-                .input("user_id", sql.Int, resRow.resident_id)
-                .input("sender_user_id", sql.Int, providerUserId)
-                .input("request_id", sql.Int, resRow.request_id)
-                .input("service_date", sql.Date, todayPakistanDate)
-                .query(`
-                    SELECT TOP 1 notification_id
-                    FROM Notifications
-                    WHERE user_id = @user_id
-                      AND sender_user_id = @sender_user_id
-                      AND request_id = @request_id
-                      AND service_date = @service_date
-                      AND notification_type IN ('ProviderNear', 'ServiceNear')
-                `);
-
-            if (dupNearNotif.recordset.length === 0) {
-                const notifTitle = "Service Is Near";
-                const notifMessage = `Your service provider is near your location. Currently ${distMeters} meters away.`;
-
-                await pool.request()
-                    .input("user_id", sql.Int, resRow.resident_id)
-                    .input("request_id", sql.Int, resRow.request_id)
-                    .input("notification_type", sql.NVarChar(30), "ProviderNear")
-                    .input("title", sql.NVarChar(100), notifTitle)
-                    .input("message", sql.NVarChar(500), notifMessage)
-                    .input("is_read", sql.Bit, 0)
-                    .input("service_date", sql.Date, todayPakistanDate)
+            if (proxRecipientUserId) {
+                const dupNearNotif = await pool.request()
+                    .input("user_id", sql.Int, proxRecipientUserId)
                     .input("sender_user_id", sql.Int, providerUserId)
+                    .input("request_id", sql.Int, resRow.request_id)
+                    .input("service_date", sql.Date, todayPakistanDate)
                     .query(`
-                        INSERT INTO Notifications (
-                            user_id, request_id, notification_type, title, message, is_read, created_at, service_date, sender_user_id
-                        ) VALUES (
-                            @user_id, @request_id, @notification_type, @title, @message, @is_read, SYSDATETIME(), @service_date, @sender_user_id
-                        )
+                        SELECT TOP 1 notification_id
+                        FROM Notifications
+                        WHERE user_id = @user_id
+                          AND sender_user_id = @sender_user_id
+                          AND request_id = @request_id
+                          AND service_date = @service_date
+                          AND notification_type IN ('ProviderNear', 'ServiceNear')
                     `);
 
-                proximityResults.push({
-                    resident_id: resRow.resident_id,
-                    resident_name: resRow.resident_name,
-                    request_id: resRow.request_id,
-                    shift: activeShift.title,
-                    distance_meters: distMeters,
-                    notified: true
-                });
+                if (dupNearNotif.recordset.length === 0) {
+                    const notifTitle = "Service Is Near";
+                    const notifMessage = `Your service provider is near your location. Currently ${distMeters} meters away.`;
 
-                geofenceEvents.push({
-                    event: "ENTER",
-                    resident_id: resRow.resident_id,
-                    resident_name: resRow.resident_name,
-                    request_id: resRow.request_id,
-                    shift: activeShift.title,
-                    distance_meters: distMeters,
-                    notification_type: "ProviderNear"
-                });
-            } else {
-                proximityResults.push({
-                    resident_id: resRow.resident_id,
-                    resident_name: resRow.resident_name,
-                    request_id: resRow.request_id,
-                    shift: activeShift.title,
-                    distance_meters: distMeters,
-                    notified: false,
-                    reason: "Already notified for today's delivery"
-                });
+                    await pool.request()
+                        .input("user_id", sql.Int, proxRecipientUserId)
+                        .input("request_id", sql.Int, resRow.request_id)
+                        .input("notification_type", sql.NVarChar(30), "ProviderNear")
+                        .input("title", sql.NVarChar(100), notifTitle)
+                        .input("message", sql.NVarChar(500), notifMessage)
+                        .input("is_read", sql.Bit, 0)
+                        .input("service_date", sql.Date, todayPakistanDate)
+                        .input("sender_user_id", sql.Int, providerUserId)
+                        .query(`
+                            INSERT INTO Notifications (
+                                user_id, request_id, notification_type, title, message, is_read, created_at, service_date, sender_user_id
+                            ) VALUES (
+                                @user_id, @request_id, @notification_type, @title, @message, @is_read, SYSDATETIME(), @service_date, @sender_user_id
+                            )
+                        `);
+
+                    proximityResults.push({
+                        resident_id: proxRecipientUserId,
+                        resident_name: resRow.resident_name,
+                        request_id: resRow.request_id,
+                        shift: activeShift.title,
+                        distance_meters: distMeters,
+                        notified: true
+                    });
+
+                    geofenceEvents.push({
+                        event: "ENTER",
+                        resident_id: proxRecipientUserId,
+                        resident_name: resRow.resident_name,
+                        request_id: resRow.request_id,
+                        shift: activeShift.title,
+                        distance_meters: distMeters,
+                        notification_type: "ProviderNear"
+                    });
+                } else {
+                    proximityResults.push({
+                        resident_id: proxRecipientUserId,
+                        resident_name: resRow.resident_name,
+                        request_id: resRow.request_id,
+                        shift: activeShift.title,
+                        distance_meters: distMeters,
+                        notified: false,
+                        reason: "Already notified for today's delivery"
+                    });
+                }
             }
         } else if (trackGeofenceState && distMeters > EXIT_RADIUS_METERS && wasInside) {
             await pool.request()
@@ -637,42 +665,44 @@ async function evaluateProximityAndNotify({
                       AND service_date = @pakistan_date
                 `);
 
-            const dupLeftNotif = await pool.request()
-                .input("user_id", sql.Int, resRow.resident_id)
-                .input("sender_user_id", sql.Int, providerUserId)
-                .input("request_id", sql.Int, resRow.request_id)
-                .input("service_date", sql.Date, todayPakistanDate)
-                .input("notification_type", sql.NVarChar(30), "ProviderLeft")
-                .query(`
-                    SELECT TOP 1 notification_id
-                    FROM Notifications
-                    WHERE user_id = @user_id
-                      AND sender_user_id = @sender_user_id
-                      AND request_id = @request_id
-                      AND service_date = @service_date
-                      AND notification_type = @notification_type
-                `);
-
-            if (dupLeftNotif.recordset.length === 0) {
-                const notifTitle = `Provider Left (${resRow.service_name})`;
-                const notifMessage = `Your ${resRow.service_name} provider (${resRow.provider_name}) has left your delivery area (currently ${distMeters}m away).`;
-
-                await pool.request()
-                    .input("user_id", sql.Int, resRow.resident_id)
-                    .input("request_id", sql.Int, resRow.request_id)
-                    .input("notification_type", sql.NVarChar(30), "ProviderLeft")
-                    .input("title", sql.NVarChar(100), notifTitle)
-                    .input("message", sql.NVarChar(500), notifMessage)
-                    .input("is_read", sql.Bit, 0)
-                    .input("service_date", sql.Date, todayPakistanDate)
+            if (proxRecipientUserId) {
+                const dupLeftNotif = await pool.request()
+                    .input("user_id", sql.Int, proxRecipientUserId)
                     .input("sender_user_id", sql.Int, providerUserId)
+                    .input("request_id", sql.Int, resRow.request_id)
+                    .input("service_date", sql.Date, todayPakistanDate)
+                    .input("notification_type", sql.NVarChar(30), "ProviderLeft")
                     .query(`
-                        INSERT INTO Notifications (
-                            user_id, request_id, notification_type, title, message, is_read, created_at, service_date, sender_user_id
-                        ) VALUES (
-                            @user_id, @request_id, @notification_type, @title, @message, @is_read, SYSDATETIME(), @service_date, @sender_user_id
-                        )
+                        SELECT TOP 1 notification_id
+                        FROM Notifications
+                        WHERE user_id = @user_id
+                          AND sender_user_id = @sender_user_id
+                          AND request_id = @request_id
+                          AND service_date = @service_date
+                          AND notification_type = @notification_type
                     `);
+
+                if (dupLeftNotif.recordset.length === 0) {
+                    const notifTitle = `Provider Left (${resRow.service_name})`;
+                    const notifMessage = `Your ${resRow.service_name} provider (${resRow.provider_name}) has left your delivery area (currently ${distMeters}m away).`;
+
+                    await pool.request()
+                        .input("user_id", sql.Int, proxRecipientUserId)
+                        .input("request_id", sql.Int, resRow.request_id)
+                        .input("notification_type", sql.NVarChar(30), "ProviderLeft")
+                        .input("title", sql.NVarChar(100), notifTitle)
+                        .input("message", sql.NVarChar(500), notifMessage)
+                        .input("is_read", sql.Bit, 0)
+                        .input("service_date", sql.Date, todayPakistanDate)
+                        .input("sender_user_id", sql.Int, providerUserId)
+                        .query(`
+                            INSERT INTO Notifications (
+                                user_id, request_id, notification_type, title, message, is_read, created_at, service_date, sender_user_id
+                            ) VALUES (
+                                @user_id, @request_id, @notification_type, @title, @message, @is_read, SYSDATETIME(), @service_date, @sender_user_id
+                            )
+                        `);
+                }
             }
 
             geofenceEvents.push({

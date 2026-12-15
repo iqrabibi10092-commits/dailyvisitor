@@ -31,6 +31,9 @@ class ProviderVisitModel {
   final bool isLocationConfigured;
   final String? residentMessage;
   final String? residentImage;
+  final int? attendanceId;
+  final int? residentId;
+  final Map<String, dynamic>? myRating;
   final String? attendanceStatus;
   final int? secondsRemaining;
   final String? confirmationDeadline;
@@ -39,6 +42,9 @@ class ProviderVisitModel {
   const ProviderVisitModel({
     required this.requestId,
     this.visitId,
+    this.attendanceId,
+    this.residentId,
+    this.myRating,
     required this.clientName,
     String? visitorName,
     required this.houseName,
@@ -255,6 +261,15 @@ class ProviderVisitModel {
       isLocationConfigured: isConfigured,
       residentMessage: json['resident_message']?.toString(),
       residentImage: (json['resident_image'] ?? json['user_image'])?.toString(),
+      attendanceId: json['attendance_id'] is int
+          ? json['attendance_id'] as int
+          : int.tryParse(json['attendance_id']?.toString() ?? ''),
+      residentId: json['resident_id'] is int
+          ? json['resident_id'] as int
+          : int.tryParse(json['resident_id']?.toString() ?? ''),
+      myRating: json['my_rating'] is Map
+          ? Map<String, dynamic>.from(json['my_rating'] as Map)
+          : null,
       attendanceStatus: json['attendance_status']?.toString(),
       secondsRemaining: json['seconds_remaining'] is int
           ? json['seconds_remaining'] as int

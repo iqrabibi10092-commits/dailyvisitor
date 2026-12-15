@@ -78,6 +78,77 @@ void main() {
       expect(ServiceScheduleHelper.isScheduledOnDate(service, saturday), isTrue);
       expect(ServiceScheduleHelper.isScheduledOnDate(service, sunday), isTrue);
     });
+
+    test('One-Time service is scheduled only on selected date and expires afterwards', () {
+      final monday = DateTime(2026, 12, 14);
+      final tuesday = DateTime(2026, 12, 15);
+      final nextMonday = DateTime(2026, 12, 21);
+
+      final oneTimeService = {
+        'status': 'Accepted',
+        'service_type': 'One-Time',
+        'repeat_type': 'One-Time',
+        'start_date': '2026-12-14',
+        'schedule': [
+          {
+            'day_title': 'Monday',
+            'shifts': ['Morning'],
+            'quantity': '1'
+          }
+        ],
+      };
+
+      expect(ServiceScheduleHelper.isScheduledOnDate(oneTimeService, monday), isTrue);
+      expect(ServiceScheduleHelper.isScheduledOnDate(oneTimeService, tuesday), isFalse);
+      expect(ServiceScheduleHelper.isScheduledOnDate(oneTimeService, nextMonday), isFalse);
+
+      final expiredService = {
+        ...oneTimeService,
+        'status': 'Expired',
+        'is_expired': true,
+      };
+      expect(ServiceScheduleHelper.isServiceEntryActive(expiredService), isFalse);
+      expect(ServiceScheduleHelper.getTodayOccurrences([expiredService], tuesday), isEmpty);
+    });
+
+    test('Shared service stays visible on Original Resident Today Schedule with synchronized alternate status', () {
+      final today = DateTime(2026, 12, 14);
+      const todayStr = '2026-12-14';
+      for (final label in [
+        'Shared – Awaiting Acceptance',
+        'Accepted by Alternate Provider',
+        'Received by Alternate Provider',
+        'Completed',
+      ]) {
+        final service = {
+          'request_id': 901,
+          'service_name': 'Milk',
+          'subservice_name': 'Fresh Milk',
+          'provider_name': 'Original Provider',
+          'status': 'Accepted',
+          'service_type': 'Regular',
+          'repeat_type': 'Weekly',
+          'shared_away_dates': [todayStr],
+          'alternate_delivery_statuses': {
+            todayStr: {
+              'state': label,
+              'label': label,
+              'alternate_user_name': 'Alt Provider B',
+            },
+          },
+          'schedule': [
+            {
+              'day_title': 'Monday',
+              'shifts': ['Morning'],
+              'quantity': '2',
+            }
+          ],
+        };
+        final occurrences = ServiceScheduleHelper.getTodayOccurrences([service], today);
+        expect(occurrences.length, 1);
+        expect(occurrences.first['delivery_status'], label);
+      }
+    });
   });
 
   group('Resident Dashboard & Today Services widget tests', () {

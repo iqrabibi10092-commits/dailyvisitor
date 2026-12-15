@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../services/api_service.dart';
+import '../../services/app_clock_service.dart';
 import '../../services/global.dart';
 import '../../widgets/monthly_attendance_calendar.dart';
 import '../../widgets/profile_avatar.dart';
@@ -32,7 +33,7 @@ class ProviderPayment extends StatefulWidget {
 }
 
 class _ProviderPaymentState extends State<ProviderPayment> {
-  DateTime month = DateTime(DateTime.now().year, DateTime.now().month);
+  DateTime month = DateTime(AppClockService.instance.now.year, AppClockService.instance.now.month);
   List<Map<String, dynamic>> payments = [];
   Map<String, List<Map<String, dynamic>>> calendarDates = {};
   bool isLoading = true;

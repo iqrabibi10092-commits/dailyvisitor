@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../../services/api_service.dart';
+import '../../services/app_clock_service.dart';
 
 typedef ResidentApiGet = Future<dynamic> Function(
   String endpoint, {
@@ -78,7 +79,7 @@ class _ResidentShareServiceDialogState
       TextEditingController(text: '1');
   final TextEditingController _notesController = TextEditingController();
   String _selectedShift = 'Morning';
-  DateTime _selectedDate = DateTime.now();
+  DateTime _selectedDate = AppClockService.instance.now;
 
   bool _isSubmitting = false;
   String? _submitError;
@@ -340,7 +341,7 @@ class _ResidentShareServiceDialogState
   }
 
   Future<void> _pickDate() async {
-    final now = DateTime.now();
+    final now = AppClockService.instance.now;
     final picked = await showDatePicker(
       context: context,
       initialDate: _selectedDate,

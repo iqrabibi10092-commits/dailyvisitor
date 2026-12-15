@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../models/resident_service_model.dart';
 import '../../services/api_service.dart';
+import '../../services/app_clock_service.dart';
 import '../../services/global.dart';
 import 'resident_search_providers.dart';
 
@@ -31,10 +32,11 @@ class _ResidentAddServiceState extends State<ResidentAddService> {
   final Map<String, TextEditingController> quantityControllers = {};
 
   // One-time service state
-  DateTime oneTimeDate = DateTime.now().add(const Duration(days: 1));
+  DateTime oneTimeDate = AppClockService.instance.now.add(const Duration(days: 1));
   final Set<String> oneTimeShifts = {'Morning'};
   final TextEditingController oneTimeQuantityController =
       TextEditingController(text: '1');
+  TimeOfDay availabilityStartTime = const TimeOfDay(hour: 6, minute: 0);
 
   final TextEditingController priceController = TextEditingController();
 
@@ -110,8 +112,8 @@ class _ResidentAddServiceState extends State<ResidentAddService> {
     final picked = await showDatePicker(
       context: context,
       initialDate: oneTimeDate,
-      firstDate: DateTime.now(),
-      lastDate: DateTime.now().add(const Duration(days: 90)),
+      firstDate: AppClockService.instance.now,
+      lastDate: AppClockService.instance.now.add(const Duration(days: 90)),
     );
     if (picked != null && mounted) {
       setState(() => oneTimeDate = picked);
@@ -129,6 +131,29 @@ class _ResidentAddServiceState extends State<ResidentAddService> {
       'Sunday'
     ];
     return days[weekday - 1];
+  }
+
+  String _formatTimeHhMm(TimeOfDay t) =>
+      '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
+
+  TimeOfDay _addOneHour(TimeOfDay t) =>
+      TimeOfDay(hour: (t.hour + 1) % 24, minute: t.minute);
+
+  String _formatTime12h(TimeOfDay t) {
+    final h12 = t.hour % 12 == 0 ? 12 : t.hour % 12;
+    final amPm = t.hour >= 12 ? 'PM' : 'AM';
+    final mm = t.minute.toString().padLeft(2, '0');
+    return '$h12:$mm $amPm';
+  }
+
+  Future<void> _pickAvailabilityStartTime() async {
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: availabilityStartTime,
+    );
+    if (picked != null && mounted) {
+      setState(() => availabilityStartTime = picked);
+    }
   }
 
   List<Map<String, dynamic>> buildOneTimeSchedule() {
@@ -207,6 +232,7 @@ class _ResidentAddServiceState extends State<ResidentAddService> {
       startFormattedDate = null;
     }
 
+    final availEnd = _addOneHour(availabilityStartTime);
     final service = ResidentServiceModel(
       serviceName: selectedService!,
       providerName: '',
@@ -219,6 +245,8 @@ class _ResidentAddServiceState extends State<ResidentAddService> {
       extraServices: [],
       price: price.toStringAsFixed(2),
       status: 'Pending',
+      availabilityStartTime: _formatTimeHhMm(availabilityStartTime),
+      availabilityEndTime: _formatTimeHhMm(availEnd),
     );
 
     setState(() => isSearching = true);
@@ -606,6 +634,52 @@ class _ResidentAddServiceState extends State<ResidentAddService> {
                     ),
                   ),
                 ],
+
+                const SizedBox(height: 16),
+                const Text(
+                  'Your 1-Hour Availability Window',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  'Select your start time. End time is automatically set to 1 hour later.',
+                  style: TextStyle(fontSize: 12.5, color: Colors.black54),
+                ),
+                const SizedBox(height: 8),
+                InkWell(
+                  onTap: _pickAvailabilityStartTime,
+                  borderRadius: BorderRadius.circular(10),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                    decoration: BoxDecoration(
+                      color: Colors.blue.shade50,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: Colors.blue.shade200),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.access_time, color: Colors.blue),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            '${_formatTime12h(availabilityStartTime)} – ${_formatTime12h(_addOneHour(availabilityStartTime))} (1 hr)',
+                            style: const TextStyle(
+                              fontSize: 14.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                        const Text(
+                          'Change',
+                          style: TextStyle(
+                            color: Colors.blue,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
 
                 const SizedBox(height: 16),
                 const Text(

@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
+import 'app_clock_service.dart';
 import 'global.dart';
 
 class ApiException implements Exception {
@@ -40,7 +41,11 @@ class ApiService {
   //phone hosptot
   //static const String baseUrl = "http://10.35.90.210:5000";
   // nytal 5hz
-  static const String baseUrl = "http://192.168.0.192:5000";
+
+  //phone hosptot
+
+  static const String baseUrl = "http://10.58.34.210:5000";
+  //static const String baseUrl = "http://10.35.90.210:5000";
 
   // ============================================
   // GET
@@ -293,6 +298,7 @@ class ApiService {
   // ============================================
 
   static dynamic _handleResponse(http.Response response) {
+    AppClockService.instance.syncFromHeaders(response.headers);
     dynamic data;
 
     try {

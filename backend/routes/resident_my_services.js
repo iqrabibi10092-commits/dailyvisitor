@@ -2,6 +2,9 @@
 const express = require("express");
 const { sql, poolPromise } = require("../db");
 const { getLifecycleInfo, formatTerminationRecord } = require("./subscription_termination");
+const { getSharedAwayDatesForResident } = require("../utils/alternate_assignment_helper");
+const { getOneTimeScheduledDate, isOneTimeSubscription } = require("../utils/one_time_subscription_helper");
+const { isExtraDateAccepted, normalizeExtraDates } = require("../utils/extra_dates_helper");
 const { fetchActivePausesMapByRequestIds, formatTemporaryPauseRow } = require("../utils/temporary_pause_service");
 const {
     normalizeShiftKey,
@@ -93,6 +96,7 @@ const getResidentServicesHandler = async (req, res) => {
                 sp.provider_id AS resolved_sp_provider_id,
                 sp.user_id AS provider_user_id,
                 sp.unit_price AS provider_unit_price,
+                sp.is_active AS sp_is_active,
                 u_prov.user_name AS provider_name,
                 u_prov.contact_no AS provider_contact,
                 u_prov.user_image AS provider_image,
@@ -125,7 +129,8 @@ const getResidentServicesHandler = async (req, res) => {
                 SELECT TOP 1
                     sp.provider_id,
                     sp.user_id,
-                    sp.unit_price
+                    sp.unit_price,
+                    sp.is_active
                 FROM ServiceProviders sp
                 WHERE sp.provider_id = sr.provider_id
                    OR (sp.user_id = sr.provider_id AND sp.subservice_id = sr.sub_service_id)
@@ -292,13 +297,18 @@ const getResidentServicesHandler = async (req, res) => {
                 }
                 : null;
             const lifecycle = getLifecycleInfo(row.selected_days, latestTermRow);
-            const rawExpiryDate = parsedDays && (parsedDays.end_date || parsedDays.expiry_date)
-                ? (parsedDays.end_date || parsedDays.expiry_date).toString().substring(0, 10)
-                : null;
+            const providerIsInactive = row.sp_is_active === false || row.sp_is_active === 0;
+            const isSubscriptionEnded = Boolean(lifecycle.is_ended || providerIsInactive);
+            const oneTimeDate = getOneTimeScheduledDate(parsedDays, row.start_date);
+            const rawExpiryDate = oneTimeDate || (
+                parsedDays && (parsedDays.end_date || parsedDays.expiry_date)
+                    ? (parsedDays.end_date || parsedDays.expiry_date).toString().substring(0, 10)
+                    : null
+            );
             const isExpiredSubscription = Boolean(
                 rawExpiryDate && rawExpiryDate < getAppTodayDateString()
             ) || normalizedStatus === "Expired";
-            const effectiveStatus = lifecycle.is_ended
+            const effectiveStatus = isSubscriptionEnded
                 ? "Ended"
                 : (lifecycle.is_paused
                     ? "Paused"
@@ -376,11 +386,17 @@ const getResidentServicesHandler = async (req, res) => {
                 }
             }
 
-            // Extract extra item days
+            // Extract extra item days (only Accepted dates are scheduled; preserve full metadata in all_selected_dates)
+            const normalizedExtraDates = requestKind === "Extra"
+                ? normalizeExtraDates(selectedDates, normalizedStatus)
+                : [];
+            const acceptedExtraDates = requestKind === "Extra"
+                ? selectedDates.filter((d) => isExtraDateAccepted(d, normalizedStatus))
+                : selectedDates;
             const extraDays = [];
             let extraQty = "1 " + (row.subservice_unit || row.price_unit || "Unit");
-            if (Array.isArray(selectedDates) && selectedDates.length > 0) {
-                for (const d of selectedDates) {
+            if (Array.isArray(acceptedExtraDates) && acceptedExtraDates.length > 0) {
+                for (const d of acceptedExtraDates) {
                     const dateVal = typeof d === "string" ? d : (d && d.date ? d.date : null);
                     if (dateVal) {
                         const dayName = getDayName(dateVal);
@@ -396,15 +412,21 @@ const getResidentServicesHandler = async (req, res) => {
 
             // Separate child extra requests from parent regular services
             if (requestKind === "Extra" && parentRequestId) {
+                const extraEffectiveStatus = (selectedDates.length > 0 && acceptedExtraDates.length === 0)
+                    ? (normalizedExtraDates.some((d) => d.status === "Pending") ? "Pending" : "Rejected")
+                    : normalizedStatus;
                 extraRequestsList.push({
                     request_id: row.request_id,
                     parent_request_id: parentRequestId,
                     item_name: extraDetails || row.subservice_name || row.service_name || "Extra Item",
-                    status: normalizedStatus,
+                    status: isSubscriptionEnded ? "Ended" : extraEffectiveStatus,
+                    provider_is_active: !providerIsInactive,
+                    parent_is_ended: isSubscriptionEnded,
                     extra_details: extraDetails,
                     delivery_days: extraDays,
                     quantity: extraQty,
-                    selected_dates: selectedDates,
+                    selected_dates: acceptedExtraDates,
+                    all_selected_dates: normalizedExtraDates,
                     cancelled_dates: cancelledDates,
                     visits: visitsList
                 });
@@ -429,9 +451,10 @@ const getResidentServicesHandler = async (req, res) => {
                     repeat_type: repeatType,
                     status: effectiveStatus,
                     raw_status: normalizedStatus,
-                    subscription_state: lifecycle.state,
-                    is_paused: lifecycle.is_paused,
-                    is_ended: lifecycle.is_ended,
+                    subscription_state: isSubscriptionEnded ? "Ended" : lifecycle.state,
+                    is_paused: lifecycle.is_paused && !isSubscriptionEnded,
+                    is_ended: isSubscriptionEnded,
+                    provider_is_active: !providerIsInactive,
                     is_temporarily_paused_today: (activePausesMap.get(row.request_id) || []).some((p) => formatTemporaryPauseRow(p, todayYmd).is_paused_today),
                     active_temporary_pause: (() => {
                         const list = (activePausesMap.get(row.request_id) || []).map((p) => formatTemporaryPauseRow(p, todayYmd));
@@ -440,8 +463,14 @@ const getResidentServicesHandler = async (req, res) => {
                     temporary_pauses: (activePausesMap.get(row.request_id) || []).map((p) => formatTemporaryPauseRow(p, todayYmd)),
                     termination_request: formatTerminationRecord(latestTermRow),
                     start_date: row.start_date,
+                    one_time_date: oneTimeDate,
+                    expiry_date: rawExpiryDate,
+                    is_one_time: isOneTimeSubscription(parsedDays),
+                    is_expired: isExpiredSubscription,
                     from_time: row.from_time,
                     to_time: row.to_time,
+                    availability_start_time: (parsedDays && typeof parsedDays === "object" && !Array.isArray(parsedDays)) ? (parsedDays.availability_start_time || null) : null,
+                    availability_end_time: (parsedDays && typeof parsedDays === "object" && !Array.isArray(parsedDays)) ? (parsedDays.availability_end_time || null) : null,
                     service_price: row.service_price !== null ? row.service_price : (row.provider_unit_price || 0),
                     unit_price: row.service_price !== null ? row.service_price : (row.provider_unit_price || 0),
                     price_unit: row.price_unit || row.subservice_unit || "unit",
@@ -472,6 +501,7 @@ const getResidentServicesHandler = async (req, res) => {
                     quantity: quantityVal || (row.subservice_unit || row.price_unit ? `1 ${row.subservice_unit || row.price_unit}` : ""),
                     schedule: scheduleList,
                     visits: visitsList,
+                    shared_away_dates: getSharedAwayDatesForResident(parsedDays, row.resident_id),
                     extra_requests: []
                 };
 
@@ -484,6 +514,9 @@ const getResidentServicesHandler = async (req, res) => {
         for (const extra of extraRequestsList) {
             if (parentMap.has(extra.parent_request_id)) {
                 const parent = parentMap.get(extra.parent_request_id);
+                if (parent.is_ended || parent.status === "Ended" || parent.provider_is_active === false) {
+                    extra.status = "Ended";
+                }
                 if (extra.delivery_days.length === 0 && parent.delivery_days && parent.delivery_days.length > 0) {
                     extra.delivery_days = [...parent.delivery_days];
                 }
@@ -533,6 +566,7 @@ const getResidentServicesHandler = async (req, res) => {
                         s.unit AS subservice_unit,
                         sp.user_id AS provider_user_id,
                         sp.unit_price AS provider_unit_price,
+                        sp.is_active AS sp_is_active,
                         u_prov.user_name AS provider_name,
                         u_prov.contact_no AS provider_contact,
                         u_prov.user_image AS provider_image,
@@ -550,7 +584,8 @@ const getResidentServicesHandler = async (req, res) => {
                         SELECT TOP 1
                             sp.provider_id,
                             sp.user_id,
-                            sp.unit_price
+                            sp.unit_price,
+                            sp.is_active
                         FROM ServiceProviders sp
                         WHERE sp.provider_id = sr.provider_id
                            OR (sp.user_id = sr.provider_id AND sp.subservice_id = sr.sub_service_id)
@@ -593,7 +628,7 @@ const getResidentServicesHandler = async (req, res) => {
                 }
 
                 const sourceLifecycle = getLifecycleInfo(sRow.selected_days);
-                if (sourceLifecycle.is_paused || sourceLifecycle.is_ended) {
+                if (sourceLifecycle.is_paused || sourceLifecycle.is_ended || sRow.sp_is_active === false || sRow.sp_is_active === 0) {
                     continue;
                 }
 
@@ -703,6 +738,7 @@ const getResidentServicesHandler = async (req, res) => {
         const acceptedServices = returnedServices.filter(s => s.status === "Accepted");
         const pausedServices = returnedServices.filter(s => s.status === "Paused");
         const endedServices = returnedServices.filter(s => s.status === "Ended");
+        const expiredServices = returnedServices.filter(s => s.status === "Expired");
         const pendingServices = returnedServices.filter(s => s.status === "Pending");
         const rejectedServices = returnedServices.filter(s => s.status === "Rejected");
 
@@ -710,6 +746,7 @@ const getResidentServicesHandler = async (req, res) => {
         const todayStr = getAppTodayDateString();
         const reqIds = returnedServices.map(s => s.request_id).filter(Boolean);
         const todayAttMap = new Map();
+        const rnaByRequestMap = new Map();
         if (reqIds.length > 0) {
             const attRes = await pool.request()
                 .input("ddate", sql.Date, todayStr)
@@ -722,12 +759,117 @@ const getResidentServicesHandler = async (req, res) => {
             for (const a of attRes.recordset) {
                 todayAttMap.set(a.request_id, formatAttendanceRow(a));
             }
+
+            const rnaRes = await pool.request()
+                .query(`
+                    SELECT
+                        rna.arrangement_id,
+                        rna.service_request_id,
+                        rna.requester_user_id,
+                        rna.recipient_user_id,
+                        CONVERT(varchar(10), rna.service_date, 120) AS service_date,
+                        rna.status,
+                        u_rec.user_name AS recipient_name
+                    FROM ResidentNeighbourArrangements rna
+                    LEFT JOIN Users u_rec ON rna.recipient_user_id = u_rec.user_id
+                    WHERE rna.service_request_id IN (${reqIds.join(",")})
+                      AND rna.status IN ('Pending', 'Accepted')
+                    ORDER BY rna.arrangement_id DESC
+                `);
+            for (const rna of rnaRes.recordset) {
+                if (!rnaByRequestMap.has(rna.service_request_id)) {
+                    rnaByRequestMap.set(rna.service_request_id, []);
+                }
+                rnaByRequestMap.get(rna.service_request_id).push(rna);
+            }
         }
         for (const s of returnedServices) {
             const att = todayAttMap.get(s.request_id) || null;
             s.today_date = todayStr;
             s.today_attendance = att;
             s.today_attendance_status = att ? att.attendance_status : "Scheduled";
+
+            if (!s.is_shared_service) {
+                const altDeliveryStatuses = {};
+                let parsedSel = {};
+                try {
+                    if (s.selected_days && (s.selected_days.startsWith("{") || s.selected_days.startsWith("["))) {
+                        const tmp = JSON.parse(s.selected_days);
+                        parsedSel = Array.isArray(tmp) ? {} : (tmp || {});
+                    }
+                } catch (_) {
+                    parsedSel = {};
+                }
+
+                const visitStatusesObj = (parsedSel.visit_statuses && typeof parsedSel.visit_statuses === "object")
+                    ? parsedSel.visit_statuses
+                    : {};
+                const sharedArrObj = (parsedSel.shared_arrangements && typeof parsedSel.shared_arrangements === "object")
+                    ? parsedSel.shared_arrangements
+                    : {};
+                const rnaList = rnaByRequestMap.get(s.request_id) || [];
+
+                const candidateDates = new Set(Object.keys(visitStatusesObj));
+                for (const entry of Object.values(sharedArrObj)) {
+                    if (entry && entry.service_date) candidateDates.add(String(entry.service_date).slice(0, 10));
+                }
+                for (const rna of rnaList) {
+                    if (rna.service_date) candidateDates.add(String(rna.service_date).slice(0, 10));
+                }
+
+                for (const dStr of candidateDates) {
+                    const vInfo = visitStatusesObj[dStr] || null;
+                    const sharedEntry = Object.values(sharedArrObj).find(
+                        (e) => e && e.service_date && String(e.service_date).slice(0, 10) === dStr &&
+                            ((e.status || "").toLowerCase() === "pending" || (e.status || "").toLowerCase() === "accepted")
+                    ) || null;
+                    const rnaRow = rnaList.find((r) => r.service_date === dStr) || null;
+
+                    const hasAlt = Boolean(
+                        rnaRow ||
+                        sharedEntry ||
+                        (vInfo && (vInfo.alternative_user_id || vInfo.arrangement_id || vInfo.status === "Alternative Assigned" || vInfo.status === "Alternative Accepted"))
+                    );
+                    if (!hasAlt) continue;
+
+                    const vStatusLower = (vInfo && vInfo.status ? vInfo.status : "").toString().trim().toLowerCase();
+                    const isCompletedOnDate =
+                        vStatusLower === "completed" ||
+                        (dStr === todayStr && att && ["Awaiting Resident", "Confirmed", "Auto-confirmed"].includes(att.attendance_status));
+                    const isReceivedOnDate =
+                        vStatusLower === "received" ||
+                        Boolean(vInfo && vInfo.received_at) ||
+                        Boolean(sharedEntry && (sharedEntry.delivery_status || "").toLowerCase() === "received");
+                    const isAcceptedOnDate =
+                        (rnaRow && (rnaRow.status || "").toLowerCase() === "accepted") ||
+                        (sharedEntry && (sharedEntry.status || "").toLowerCase() === "accepted") ||
+                        vStatusLower === "alternative assigned" ||
+                        vStatusLower === "alternative accepted";
+
+                    let state = "Pending";
+                    let label = "Shared – Awaiting Acceptance";
+                    if (isCompletedOnDate) {
+                        state = "Completed";
+                        label = "Completed";
+                    } else if (isReceivedOnDate) {
+                        state = "Received";
+                        label = "Received by Alternate Provider";
+                    } else if (isAcceptedOnDate) {
+                        state = "Accepted";
+                        label = "Accepted by Alternate Provider";
+                    }
+
+                    altDeliveryStatuses[dStr] = {
+                        state,
+                        label,
+                        arrangement_id: (rnaRow && rnaRow.arrangement_id) || (sharedEntry && sharedEntry.arrangement_id) || (vInfo && vInfo.arrangement_id) || null,
+                        alternate_user_id: (rnaRow && rnaRow.recipient_user_id) || (sharedEntry && sharedEntry.recipient_user_id) || (vInfo && (vInfo.alternative_user_id || vInfo.actual_provider_id)) || null,
+                        alternate_user_name: (rnaRow && rnaRow.recipient_name) || (sharedEntry && sharedEntry.recipient_name) || (vInfo && vInfo.alternative_user_name) || null,
+                    };
+                }
+
+                s.alternate_delivery_statuses = altDeliveryStatuses;
+            }
         }
 
         return res.status(200).json({
@@ -737,6 +879,7 @@ const getResidentServicesHandler = async (req, res) => {
             accepted: acceptedServices,
             paused: pausedServices,
             ended: endedServices,
+            expired: expiredServices,
             pending: pendingServices,
             rejected: rejectedServices
         });

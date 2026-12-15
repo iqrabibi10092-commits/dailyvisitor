@@ -62,7 +62,7 @@ class _ResidentShiftDeliveriesScreenState
 
     if (widget.allServices != null && widget.allServices!.isNotEmpty) {
       _weeklySubscriptions = widget.allServices!
-          .where((s) => ServiceScheduleHelper.isSubscriptionActive(s['status']))
+          .where((s) => ServiceScheduleHelper.isServiceEntryActive(s))
           .map((e) => Map<String, dynamic>.from(e))
           .toList();
     } else {
@@ -83,7 +83,7 @@ class _ResidentShiftDeliveriesScreenState
         final parsed = data
             .whereType<Map>()
             .map((e) => Map<String, dynamic>.from(e))
-            .where((s) => ServiceScheduleHelper.isSubscriptionActive(s['status']))
+            .where((s) => ServiceScheduleHelper.isServiceEntryActive(s))
             .toList();
         setState(() {
           _weeklySubscriptions = parsed;

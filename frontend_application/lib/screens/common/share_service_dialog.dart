@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import '../../services/api_service.dart';
+import '../../services/app_clock_service.dart';
 import '../../services/global.dart';
 
 class ShareServiceDialog extends StatefulWidget {
@@ -45,7 +46,7 @@ class _ShareServiceDialogState extends State<ShareServiceDialog> {
   final TextEditingController shiftController = TextEditingController(text: 'Morning Shift');
   final TextEditingController instructionsController = TextEditingController();
 
-  DateTime selectedDate = DateTime.now().add(const Duration(days: 1));
+  DateTime selectedDate = AppClockService.instance.now.add(const Duration(days: 1));
   bool isSharing = false;
 
   @override
@@ -170,7 +171,7 @@ class _ShareServiceDialogState extends State<ShareServiceDialog> {
 
     // Otherwise, pick next upcoming date that matches one of the selectedDays
     for (int i = 0; i <= 7; i++) {
-      final candidate = DateTime.now().add(Duration(days: i));
+      final candidate = AppClockService.instance.now.add(Duration(days: i));
       final candName = allWeekdays[candidate.weekday - 1];
       if (selectedDays.contains(candName)) {
         selectedDate = candidate;
@@ -241,8 +242,8 @@ class _ShareServiceDialogState extends State<ShareServiceDialog> {
     final picked = await showDatePicker(
       context: context,
       initialDate: selectedDate,
-      firstDate: DateTime.now(),
-      lastDate: DateTime.now().add(const Duration(days: 60)),
+      firstDate: AppClockService.instance.now,
+      lastDate: AppClockService.instance.now.add(const Duration(days: 60)),
     );
     if (picked != null && mounted) {
       setState(() {

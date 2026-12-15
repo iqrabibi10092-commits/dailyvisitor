@@ -2,12 +2,16 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 //import 'package:frontend_application/screens/signup_screen.dart';
 import 'screens/login_screen.dart';
+import 'services/app_clock_service.dart';
 import 'services/offline_map_service.dart';
 //import 'screens/provider/provider_service_setup.dart';
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   // Automatically initialize preloaded Punjab offline MBTiles in app-private storage
   unawaited(OfflineMapService.instance.ensureInitialized());
+  // Initialize and keep shared App Date & Time synchronized
+  unawaited(AppClockService.instance.fetchFromServer());
+  AppClockService.instance.startAutoSync();
   runApp(const MyApp());
 }
 

@@ -18,11 +18,22 @@ const providerVisitsRoutes = require("./routes/provider_visits");
 
 
 const app = express();
-app.use(cors());
+const appSettingsRoutes = require("./routes/app_settings");
+const { ensureAppSettingsSchema, getCachedClockSnapshot } = require("./utils/app_clock_service");
+app.use(cors({
+    exposedHeaders: ["x-app-datetime", "x-app-clock-version", "x-app-utc-ms"]
+}));
 app.use(express.json());
 app.use(express.urlencoded({
     extended: true
 }));
+app.use((req, res, next) => {
+    const snap = getCachedClockSnapshot();
+    res.setHeader("x-app-datetime", snap.effective_app_datetime);
+    res.setHeader("x-app-clock-version", String(snap.version));
+    res.setHeader("x-app-utc-ms", String(snap.effective_app_utc_ms));
+    next();
+});
 
 const uploadsDir = path.join(__dirname, "uploads");
 fs.mkdirSync(uploadsDir, { recursive: true });
@@ -68,6 +79,14 @@ app.use("/api/subscriptions", subscriptionTerminationRoutes);
 // Out of Station Temporary Service Pause / Early Resume route
 const temporaryPauseRoutes = require("./routes/temporary_pause");
 app.use("/api/pause", temporaryPauseRoutes);
+
+// Central App Date & Time Settings route
+app.use("/api/settings", appSettingsRoutes);
+
+// Two-Way Delivery Ratings & Reputation route
+const ratingsRoutes = require("./routes/ratings");
+const { ensureRatingsSchema } = require("./utils/ratings_service");
+app.use("/api/ratings", ratingsRoutes);
 
 const PORT = 5000;
 
@@ -119,7 +138,9 @@ app.listen(PORT, () => {
     (async () => {
         try {
             const pool = await poolPromise;
+            await ensureAppSettingsSchema(pool);
             await ensureAttendanceSchema(pool);
+            await ensureRatingsSchema(pool);
             await processExpiredConfirmations(pool);
             setInterval(async () => {
                 try {

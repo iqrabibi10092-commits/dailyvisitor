@@ -1,4 +1,8 @@
 const { sql } = require("../db");
+const { getAppNow, getCachedClockSnapshot } = require("./app_clock_service");
+const { resolveAlternateAssignmentForDate } = require("./alternate_assignment_helper");
+const { getOneTimeScheduledDate, isOneTimeSubscription } = require("./one_time_subscription_helper");
+const { isExtraDateAccepted } = require("./extra_dates_helper");
 
 const DEFAULT_CONFIRMATION_TTL_SECONDS = 24 * 60 * 60; // 24 hours
 
@@ -14,7 +18,7 @@ let schemaPromise = null;
 let autoConfirmRunning = false;
 
 function getAppTodayDateString() {
-    return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Karachi" }).format(new Date());
+    return getCachedClockSnapshot().app_date;
 }
 
 function getDayNameFromDate(dateStr) {
@@ -133,9 +137,17 @@ function isDateScheduledForRequest(srRow, dateStr) {
         );
         if (cancelledSet.has(dateStr)) return false;
         const dates = Array.isArray(parsed.selected_dates)
-            ? parsed.selected_dates.map((d) => formatDateYmd(typeof d === "object" && d !== null ? d.date : d)).filter(Boolean)
+            ? parsed.selected_dates
+                .filter((d) => isExtraDateAccepted(d, srRow.status))
+                .map((d) => formatDateYmd(typeof d === "object" && d !== null ? d.date : d))
+                .filter(Boolean)
             : [];
         return dates.includes(dateStr);
+    }
+
+    if (isOneTimeSubscription(parsed)) {
+        const oneTimeDate = getOneTimeScheduledDate(parsed, srRow.start_date);
+        return Boolean(oneTimeDate && dateStr === oneTimeDate);
     }
 
     const repeatType = (parsed.repeat_type || "").toString().toLowerCase();
@@ -261,7 +273,7 @@ function formatAttendanceRow(row) {
         if (row.seconds_remaining !== undefined && row.seconds_remaining !== null) {
             secondsRemaining = Math.max(0, parseInt(row.seconds_remaining, 10) || 0);
         } else {
-            const diffMs = new Date(row.confirmation_deadline).getTime() - Date.now();
+            const diffMs = new Date(row.confirmation_deadline).getTime() - getCachedClockSnapshot().effective_app_utc_ms;
             secondsRemaining = Math.max(0, Math.floor(diffMs / 1000));
         }
     }
@@ -700,6 +712,7 @@ async function markProviderCompleted(pool, { requestId, deliveryDate, providerUs
         }
 
         const pricing = extractDeliveryQuantityAndRate(srRow, dateStr);
+        const appNow = await getAppNow(pool);
         let savedRow;
 
         if (existingAttRes.recordset.length === 0) {
@@ -714,6 +727,7 @@ async function markProviderCompleted(pool, { requestId, deliveryDate, providerUs
                 .input("uprice", sql.Decimal(10, 2), pricing.unitPrice)
                 .input("punit", sql.NVarChar(30), pricing.priceUnit)
                 .input("ttl", sql.Int, ttl)
+                .input("app_now", sql.DateTime2, appNow)
                 .query(`
                     INSERT INTO DeliveryAttendances (
                         request_id, resident_id, provider_user_id, sub_service_id, service_name,
@@ -723,12 +737,12 @@ async function markProviderCompleted(pool, { requestId, deliveryDate, providerUs
                     )
                     OUTPUT
                         INSERTED.*,
-                        DATEDIFF(second, SYSUTCDATETIME(), INSERTED.confirmation_deadline) AS seconds_remaining
+                        DATEDIFF(second, @app_now, INSERTED.confirmation_deadline) AS seconds_remaining
                     VALUES (
                         @req_id, @res_id, @prov_uid, @sub_id, @svc_name,
                         @ddate, @qty, @uprice, @punit,
                         N'Awaiting Resident', 1, SYSUTCDATETIME(),
-                        DATEADD(second, @ttl, SYSUTCDATETIME()), SYSUTCDATETIME()
+                        DATEADD(second, @ttl, @app_now), SYSUTCDATETIME()
                     )
                 `);
             savedRow = insRes.recordset[0];
@@ -739,6 +753,7 @@ async function markProviderCompleted(pool, { requestId, deliveryDate, providerUs
                 .input("qty", sql.Decimal(10, 2), pricing.quantity)
                 .input("uprice", sql.Decimal(10, 2), pricing.unitPrice)
                 .input("ttl", sql.Int, ttl)
+                .input("app_now", sql.DateTime2, appNow)
                 .query(`
                     UPDATE DeliveryAttendances
                     SET provider_user_id = @prov_uid,
@@ -747,11 +762,11 @@ async function markProviderCompleted(pool, { requestId, deliveryDate, providerUs
                         attendance_status = N'Awaiting Resident',
                         provider_confirmed = 1,
                         provider_confirmed_at = SYSUTCDATETIME(),
-                        confirmation_deadline = DATEADD(second, @ttl, SYSUTCDATETIME()),
+                        confirmation_deadline = DATEADD(second, @ttl, @app_now),
                         updated_at = SYSUTCDATETIME()
                     OUTPUT
                         INSERTED.*,
-                        DATEDIFF(second, SYSUTCDATETIME(), INSERTED.confirmation_deadline) AS seconds_remaining
+                        DATEDIFF(second, @app_now, INSERTED.confirmation_deadline) AS seconds_remaining
                     WHERE attendance_id = @aid
                 `);
             savedRow = updRes.recordset[0];
@@ -778,16 +793,29 @@ async function markProviderCompleted(pool, { requestId, deliveryDate, providerUs
             .input("sd", sql.NVarChar(sql.MAX), JSON.stringify(parsed))
             .query("UPDATE ServiceRequests SET selected_days = @sd WHERE request_id = @req_id");
 
-        // Notify Resident that delivery confirmation is required
-        await insertNotificationIfMissing(transaction, {
-            userId: srRow.resident_id,
-            senderUserId: provUserId,
-            requestId: reqId,
-            deliveryDate: dateStr,
-            type: "ServiceCompleted",
-            title: "Confirm Delivery Received",
-            message: `${srRow.provider_name} marked ${serviceDisplay} (${pricing.quantity} ${pricing.priceUnit}) complete for ${dateStr}. Please confirm Delivered or Not Delivered within 24 hours.`,
-        });
+        // Notify Original Resident (and Alternate Recipient if a separate friend received it)
+        const altCompInfo = resolveAlternateAssignmentForDate(
+            parsed,
+            dateStr,
+            srRow.resident_id,
+            srRow.provider_user_id
+        );
+        const compNotifTargets = new Set([srRow.resident_id]);
+        if (altCompInfo.has_alternate_recipient && altCompInfo.alternate_recipient_user_id) {
+            compNotifTargets.add(altCompInfo.alternate_recipient_user_id);
+        }
+
+        for (const targetUid of compNotifTargets) {
+            await insertNotificationIfMissing(transaction, {
+                userId: targetUid,
+                senderUserId: provUserId,
+                requestId: reqId,
+                deliveryDate: dateStr,
+                type: "ServiceCompleted",
+                title: "Confirm Delivery Received",
+                message: `${srRow.provider_name} marked ${serviceDisplay} (${pricing.quantity} ${pricing.priceUnit}) complete for ${dateStr}. Please confirm Delivered or Not Delivered within 24 hours.`,
+            });
+        }
 
         await transaction.commit();
         return {
@@ -983,14 +1011,17 @@ async function processExpiredConfirmations(pool) {
 
     try {
         await ensureAttendanceSchema(pool);
+        const appNow = await getAppNow(pool);
 
-        const expiredCandidates = await pool.request().query(`
+        const expiredCandidates = await pool.request()
+            .input("app_now", sql.DateTime2, appNow)
+            .query(`
             SELECT attendance_id, request_id, CONVERT(varchar(10), delivery_date, 120) AS delivery_date
             FROM DeliveryAttendances
             WHERE attendance_status = N'Awaiting Resident'
               AND provider_confirmed = 1
               AND confirmation_deadline IS NOT NULL
-              AND confirmation_deadline <= SYSUTCDATETIME()
+              AND confirmation_deadline <= @app_now
             ORDER BY confirmation_deadline ASC
         `);
 

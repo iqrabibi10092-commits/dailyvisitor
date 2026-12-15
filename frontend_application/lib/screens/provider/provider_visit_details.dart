@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 
 import '../../widgets/profile_avatar.dart';
+import '../../widgets/rating_dialog.dart';
+import '../../widgets/user_reputation_sheet.dart';
 
-class ProviderVisitDetails extends StatelessWidget {
+class ProviderVisitDetails extends StatefulWidget {
   final String clientName;
   final String time;
   final String quantity;
@@ -22,6 +24,10 @@ class ProviderVisitDetails extends StatelessWidget {
   final int? priorityRank;
   final String? priorityReason;
   final String? residentImage;
+  final int? attendanceId;
+  final String? attendanceStatus;
+  final int? residentId;
+  final Map<String, dynamic>? myRating;
 
   const ProviderVisitDetails({
     super.key,
@@ -44,10 +50,51 @@ class ProviderVisitDetails extends StatelessWidget {
     this.priorityRank,
     this.priorityReason,
     this.residentImage,
+    this.attendanceId,
+    this.attendanceStatus,
+    this.residentId,
+    this.myRating,
   });
 
   @override
+  State<ProviderVisitDetails> createState() => _ProviderVisitDetailsState();
+}
+
+class _ProviderVisitDetailsState extends State<ProviderVisitDetails> {
+  Map<String, dynamic>? _currentRating;
+
+  @override
+  void initState() {
+    super.initState();
+    _currentRating = widget.myRating != null
+        ? Map<String, dynamic>.from(widget.myRating!)
+        : null;
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final clientName = widget.clientName;
+    final time = widget.time;
+    final quantity = widget.quantity;
+    final distance = widget.distance;
+    final service = widget.service;
+    final status = widget.status;
+    final reason = widget.reason;
+    final destinationAddress = widget.destinationAddress;
+    final residentMessage = widget.residentMessage;
+    final date = widget.date;
+    final deliveryWindow = widget.deliveryWindow;
+    final area = widget.area;
+    final city = widget.city;
+    final houseName = widget.houseName;
+    final destinationLat = widget.destinationLat;
+    final destinationLon = widget.destinationLon;
+    final priorityRank = widget.priorityRank;
+    final priorityReason = widget.priorityReason;
+    final residentImage = widget.residentImage;
+    final isEligibleToRate = widget.attendanceId != null &&
+        (widget.attendanceStatus == 'Confirmed' ||
+            widget.attendanceStatus == 'Auto-confirmed');
     return Scaffold(
       backgroundColor: Colors.grey[100],
 
@@ -504,6 +551,55 @@ class ProviderVisitDetails extends StatelessWidget {
                 ),
               ),
             ),
+            if (isEligibleToRate) ...[
+              const SizedBox(height: 12),
+              SizedBox(
+                width: double.infinity,
+                height: 46,
+                child: OutlinedButton.icon(
+                  key: Key('visit_details_rate_resident_${widget.attendanceId}'),
+                  onPressed: () async {
+                    final saved = await showRatingDialog(
+                      context,
+                      attendanceId: widget.attendanceId!,
+                      targetName: clientName,
+                      targetRoleLabel: 'Resident',
+                      existingRating: _currentRating,
+                    );
+                    if (saved != null && mounted) {
+                      setState(() => _currentRating = saved);
+                    }
+                  },
+                  icon: Icon(
+                    _currentRating != null ? Icons.edit : Icons.star_rate_rounded,
+                    color: Colors.amber.shade800,
+                  ),
+                  label: Text(
+                    _currentRating != null
+                        ? 'Edit Resident Rating (★ ${_currentRating!['stars']})'
+                        : 'Rate Resident',
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                ),
+              ),
+            ],
+            if (widget.residentId != null) ...[
+              const SizedBox(height: 8),
+              SizedBox(
+                width: double.infinity,
+                child: TextButton.icon(
+                  onPressed: () => showUserReputationSheet(
+                    context,
+                    userId: widget.residentId!,
+                    userName: clientName,
+                    userImage: residentImage,
+                    roleLabel: 'Resident',
+                  ),
+                  icon: const Icon(Icons.reviews_outlined, size: 18),
+                  label: const Text('View Resident Reputation & Feedback'),
+                ),
+              ),
+            ],
           ],
         ),
       ),

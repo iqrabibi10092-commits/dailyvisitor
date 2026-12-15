@@ -15,10 +15,12 @@ const {
     confirmResidentDelivery,
     processExpiredConfirmations,
 } = require("../utils/attendance_service");
+const { ensureRatingsSchema, formatRatingRow } = require("../utils/ratings_service");
 const {
     fetchActivePausesMapByRequestIds,
     getTemporaryPauseStatusForDate,
 } = require("../utils/temporary_pause_service");
+const { resolveAlternateAssignmentForDate } = require("../utils/alternate_assignment_helper");
 
 const router = express.Router();
 
@@ -223,6 +225,29 @@ async function buildMonthlyAttendanceCalendar(pool, { userId, role, month }) {
                 };
             }
 
+            const altCalInfo = resolveAlternateAssignmentForDate(
+                parsed,
+                dateStr,
+                srRow.resident_id,
+                srRow.provider_user_id
+            );
+            entry.is_alternative_handled = Boolean(
+                altCalInfo.has_alternate_recipient ||
+                altCalInfo.is_resident_shared_away ||
+                altCalInfo.is_provider_substituted
+            );
+            entry.handled_by_user_id =
+                altCalInfo.alternate_recipient_user_id ||
+                altCalInfo.alternate_provider_user_id ||
+                null;
+            entry.handled_by_name =
+                altCalInfo.alternate_recipient_name ||
+                altCalInfo.alternate_provider_name ||
+                null;
+            entry.handled_by_role =
+                altCalInfo.alternate_user_role ||
+                (altCalInfo.has_alternate_recipient ? "RESIDENT" : null);
+
             if (!calendarDates[dateStr]) {
                 calendarDates[dateStr] = [];
             }
@@ -383,6 +408,7 @@ router.get("/resident/:userId", async (req, res) => {
 
         const pool = await poolPromise;
         await ensureAttendanceSchema(pool);
+        await ensureRatingsSchema(pool);
         await processExpiredConfirmations(pool);
 
         const result = await pool.request()
@@ -393,10 +419,16 @@ router.get("/resident/:userId", async (req, res) => {
                     DATEDIFF(second, SYSUTCDATETIME(), da.confirmation_deadline) AS seconds_remaining,
                     u_prov.user_name AS provider_name,
                     u_prov.user_image AS provider_image,
-                    p.status AS payment_status
+                    p.status AS payment_status,
+                    dr.rating_id AS my_rating_id,
+                    dr.stars AS my_rating_stars,
+                    dr.comment AS my_rating_comment,
+                    dr.created_at AS my_rating_created_at,
+                    dr.updated_at AS my_rating_updated_at
                 FROM DeliveryAttendances da
                 INNER JOIN Users u_prov ON da.provider_user_id = u_prov.user_id
                 LEFT JOIN Payments p ON da.payment_id = p.payment_id
+                LEFT JOIN DeliveryRatings dr ON da.attendance_id = dr.attendance_id AND dr.rater_user_id = @resident_id
                 WHERE da.resident_id = @resident_id
                 ORDER BY
                     CASE WHEN da.attendance_status = N'Awaiting Resident' THEN 0 ELSE 1 END,
@@ -408,6 +440,22 @@ router.get("/resident/:userId", async (req, res) => {
             ...formatAttendanceRow(row),
             provider_name: row.provider_name || "Provider",
             provider_image: row.provider_image || null,
+            my_rating: row.my_rating_id
+                ? formatRatingRow({
+                      rating_id: row.my_rating_id,
+                      attendance_id: row.attendance_id,
+                      request_id: row.request_id,
+                      rater_user_id: userId,
+                      ratee_user_id: row.provider_user_id,
+                      rater_role: "RESIDENT",
+                      service_name: row.service_name,
+                      delivery_date: row.delivery_date,
+                      stars: row.my_rating_stars,
+                      comment: row.my_rating_comment,
+                      created_at: row.my_rating_created_at,
+                      updated_at: row.my_rating_updated_at,
+                  })
+                : null,
         }));
 
         const pendingConfirmations = attendances.filter(
@@ -551,6 +599,31 @@ router.get("/provider/:userId", async (req, res) => {
             });
         }
 
+        // Attach provider's own submitted ratings for any completed attendances on this date
+        const completedIds = items
+            .map((it) => Number(it.attendance_id))
+            .filter((id) => !Number.isNaN(id) && id > 0);
+        if (completedIds.length > 0) {
+            await ensureRatingsSchema(pool);
+            const rReq = pool.request().input("prov_uid", sql.Int, providerUserId);
+            const ph = completedIds.map((id, idx) => {
+                rReq.input(`aid_${idx}`, sql.Int, id);
+                return `@aid_${idx}`;
+            });
+            const myRatingsRes = await rReq.query(`
+                SELECT * FROM DeliveryRatings
+                WHERE rater_user_id = @prov_uid AND attendance_id IN (${ph.join(",")})
+            `);
+            const myRatingMap = new Map(
+                myRatingsRes.recordset.map((r) => [Number(r.attendance_id), formatRatingRow(r)])
+            );
+            for (const item of items) {
+                if (item.attendance_id) {
+                    item.my_rating = myRatingMap.get(Number(item.attendance_id)) || null;
+                }
+            }
+        }
+
         return res.status(200).json({
             success: true,
             delivery_date: targetDate,
@@ -561,6 +634,88 @@ router.get("/provider/:userId", async (req, res) => {
         return res.status(500).json({
             success: false,
             message: "Server error fetching provider scheduled attendance.",
+            error: error.message,
+        });
+    }
+});
+
+// ============================================================
+// 5b. GET /api/attendance/request/:requestId
+// Returns all DeliveryAttendances for a subscription (for Resident or Provider) with my_rating
+// ============================================================
+router.get("/request/:requestId", async (req, res) => {
+    try {
+        const requestId = parseInt(req.params.requestId, 10);
+        const viewerId = parseInt(req.headers["x-user-id"] || req.query.user_id, 10);
+        if (!requestId || isNaN(requestId)) {
+            return res.status(400).json({ success: false, message: "Valid requestId is required." });
+        }
+        if (!viewerId || isNaN(viewerId)) {
+            return res.status(401).json({ success: false, message: "Authenticated user ID is required." });
+        }
+
+        const pool = await poolPromise;
+        await ensureAttendanceSchema(pool);
+        await ensureRatingsSchema(pool);
+        await processExpiredConfirmations(pool);
+
+        const result = await pool.request()
+            .input("request_id", sql.Int, requestId)
+            .input("viewer_id", sql.Int, viewerId)
+            .query(`
+                SELECT
+                    da.*,
+                    DATEDIFF(second, SYSUTCDATETIME(), da.confirmation_deadline) AS seconds_remaining,
+                    u_res.user_name AS resident_name,
+                    u_prov.user_name AS provider_name,
+                    dr.rating_id AS my_rating_id,
+                    dr.stars AS my_rating_stars,
+                    dr.comment AS my_rating_comment,
+                    dr.created_at AS my_rating_created_at,
+                    dr.updated_at AS my_rating_updated_at
+                FROM DeliveryAttendances da
+                INNER JOIN Users u_res ON da.resident_id = u_res.user_id
+                INNER JOIN Users u_prov ON da.provider_user_id = u_prov.user_id
+                LEFT JOIN DeliveryRatings dr
+                    ON da.attendance_id = dr.attendance_id
+                   AND dr.rater_user_id = @viewer_id
+                WHERE da.request_id = @request_id
+                  AND (da.resident_id = @viewer_id OR da.provider_user_id = @viewer_id)
+                ORDER BY da.delivery_date DESC, da.attendance_id DESC
+            `);
+
+        const attendances = result.recordset.map((row) => ({
+            ...formatAttendanceRow(row),
+            resident_name: row.resident_name || "Resident",
+            provider_name: row.provider_name || "Provider",
+            my_rating: row.my_rating_id
+                ? formatRatingRow({
+                      rating_id: row.my_rating_id,
+                      attendance_id: row.attendance_id,
+                      request_id: row.request_id,
+                      rater_user_id: viewerId,
+                      ratee_user_id: Number(row.resident_id) === viewerId ? row.provider_user_id : row.resident_id,
+                      rater_role: Number(row.resident_id) === viewerId ? "RESIDENT" : "PROVIDER",
+                      service_name: row.service_name,
+                      delivery_date: row.delivery_date,
+                      stars: row.my_rating_stars,
+                      comment: row.my_rating_comment,
+                      created_at: row.my_rating_created_at,
+                      updated_at: row.my_rating_updated_at,
+                  })
+                : null,
+        }));
+
+        return res.status(200).json({
+            success: true,
+            request_id: requestId,
+            attendances,
+        });
+    } catch (error) {
+        console.error("GET /attendance/request/:requestId error:", error);
+        return res.status(500).json({
+            success: false,
+            message: "Server error fetching request attendances.",
             error: error.message,
         });
     }

@@ -1,6 +1,7 @@
 const express = require("express");
 const { sql, poolPromise } = require("../db");
 const { getLifecycleInfo } = require("./subscription_termination");
+const { getCachedClockSnapshot } = require("../utils/app_clock_service");
 
 const router = express.Router();
 
@@ -840,7 +841,7 @@ router.post("/share-service", async (req, res) => {
             (recipientUser && (recipientUser.role || "").toUpperCase().trim() === "RESIDENT") &&
             isResidentOwner;
 
-        const targetDate = service_date || new Date().toISOString().slice(0, 10);
+        const targetDate = service_date || getCachedClockSnapshot().app_date;
 
         // Normalize selected_days if sent from client (array of weekday strings or comma-separated)
         let normalizedSelectedDays = [];
@@ -1558,6 +1559,163 @@ router.post("/respond-service", async (req, res) => {
 });
 
 // ============================================================
+// 6b. POST /api/friends/arrangement/:arrangementId/received
+// Alternate Provider / Friend marks a shared delivery as Received
+// and sends a deduplicated notification to the Original Resident.
+// ============================================================
+router.post("/arrangement/:arrangementId/received", async (req, res) => {
+    const arrangementId = parseInt(req.params.arrangementId, 10);
+    const rawUserId = req.headers["x-user-id"] || req.body.user_id;
+    const currentUserId = parseInt(rawUserId, 10);
+
+    if (!arrangementId || isNaN(arrangementId)) {
+        return res.status(400).json({ success: false, message: "Valid arrangementId is required." });
+    }
+    if (!currentUserId || isNaN(currentUserId)) {
+        return res.status(401).json({ success: false, message: "Valid authenticated user ID is required." });
+    }
+
+    const pool = await poolPromise;
+    const transaction = new sql.Transaction(pool);
+
+    try {
+        await transaction.begin();
+
+        const arrRes = await new sql.Request(transaction)
+            .input("arr_id", sql.Int, arrangementId)
+            .query(`
+                SELECT
+                    rna.arrangement_id,
+                    rna.requester_user_id,
+                    rna.recipient_user_id,
+                    rna.service_request_id,
+                    CONVERT(varchar(10), rna.service_date, 120) AS service_date,
+                    rna.status,
+                    sr.resident_id,
+                    sr.selected_days,
+                    s.name AS service_name,
+                    u_rec.user_name AS recipient_name
+                FROM ResidentNeighbourArrangements rna WITH (UPDLOCK, HOLDLOCK)
+                INNER JOIN ServiceRequests sr WITH (UPDLOCK, HOLDLOCK) ON rna.service_request_id = sr.request_id
+                INNER JOIN SubService s ON sr.sub_service_id = s.Id
+                INNER JOIN Users u_rec ON rna.recipient_user_id = u_rec.user_id
+                WHERE rna.arrangement_id = @arr_id
+            `);
+
+        if (arrRes.recordset.length === 0) {
+            await transaction.rollback();
+            return res.status(404).json({ success: false, message: "Arrangement not found." });
+        }
+
+        const arr = arrRes.recordset[0];
+        if (arr.recipient_user_id !== currentUserId) {
+            await transaction.rollback();
+            return res.status(403).json({
+                success: false,
+                message: "Unauthorized: only the assigned Alternate Provider can mark this delivery as received."
+            });
+        }
+        if ((arr.status || "").toLowerCase() !== "accepted") {
+            await transaction.rollback();
+            return res.status(400).json({
+                success: false,
+                message: `Cannot mark delivery received when arrangement status is ${arr.status}.`
+            });
+        }
+
+        const targetDate = arr.service_date || getCachedClockSnapshot().app_date;
+        const nowIso = new Date().toISOString();
+
+        let parsed = {};
+        try {
+            if (arr.selected_days && (arr.selected_days.startsWith("{") || arr.selected_days.startsWith("["))) {
+                const tmp = JSON.parse(arr.selected_days);
+                parsed = Array.isArray(tmp) ? { days: tmp } : (tmp || {});
+            }
+        } catch (_) {
+            parsed = {};
+        }
+
+        if (!parsed.visit_statuses || typeof parsed.visit_statuses !== "object") {
+            parsed.visit_statuses = {};
+        }
+        parsed.visit_statuses[targetDate] = {
+            ...(parsed.visit_statuses[targetDate] || {}),
+            status: "Received",
+            received_at: (parsed.visit_statuses[targetDate] && parsed.visit_statuses[targetDate].received_at) || nowIso,
+            received_by_user_id: currentUserId,
+            received_by_name: arr.recipient_name,
+            alternative_user_id: currentUserId,
+            alternative_user_name: arr.recipient_name,
+            assigned_by_user_id: arr.requester_user_id,
+            arrangement_id: arr.arrangement_id,
+            updated_at: nowIso,
+        };
+
+        const arrKey = String(arr.arrangement_id);
+        if (parsed.shared_arrangements && parsed.shared_arrangements[arrKey]) {
+            parsed.shared_arrangements[arrKey] = {
+                ...parsed.shared_arrangements[arrKey],
+                delivery_status: "Received",
+                received_at: parsed.shared_arrangements[arrKey].received_at || nowIso,
+                received_by_user_id: currentUserId,
+            };
+        }
+
+        await new sql.Request(transaction)
+            .input("req_id", sql.Int, arr.service_request_id)
+            .input("sd", sql.NVarChar(sql.MAX), JSON.stringify(parsed))
+            .query("UPDATE ServiceRequests SET selected_days = @sd WHERE request_id = @req_id");
+
+        const origResidentId = arr.resident_id || arr.requester_user_id;
+        const notifMsg = "Your Alternate Provider has received your service delivery.";
+
+        await new sql.Request(transaction)
+            .input("user_id", sql.Int, origResidentId)
+            .input("request_id", sql.Int, arr.service_request_id)
+            .input("service_date", sql.Date, targetDate)
+            .input("notification_type", sql.NVarChar(30), "ServiceArrived")
+            .input("title", sql.NVarChar(100), "Delivery Received by Alternate Provider")
+            .input("message", sql.NVarChar(500), notifMsg)
+            .input("sender_user_id", sql.Int, currentUserId)
+            .input("related_notif_id", sql.Int, arr.arrangement_id)
+            .query(`
+                IF NOT EXISTS (
+                    SELECT 1 FROM Notifications
+                    WHERE user_id = @user_id
+                      AND request_id = @request_id
+                      AND service_date = @service_date
+                      AND notification_type = @notification_type
+                      AND message = @message
+                )
+                BEGIN
+                    INSERT INTO Notifications (
+                        user_id, request_id, notification_type, title, message,
+                        is_read, created_at, service_date, sender_user_id, related_notification_id
+                    )
+                    VALUES (
+                        @user_id, @request_id, @notification_type, @title, @message,
+                        0, SYSDATETIME(), @service_date, @sender_user_id, @related_notif_id
+                    )
+                END
+            `);
+
+        await transaction.commit();
+        return res.status(200).json({
+            success: true,
+            status: "Received",
+            delivery_status: "Received by Alternate Provider",
+            service_date: targetDate,
+            message: "Delivery marked as received."
+        });
+    } catch (error) {
+        try { await transaction.rollback(); } catch (_) {}
+        console.error("Mark arrangement received error:", error);
+        return res.status(500).json({ success: false, message: "Server error marking delivery received.", error: error.message });
+    }
+});
+
+// ============================================================
 // 7. GET /api/friends/shared-details/:arrangementId
 // View details of shared alternative service
 // ============================================================
@@ -1825,6 +1983,297 @@ router.get("/user-services", async (req, res) => {
     } catch (e) {
         console.error("User services error:", e);
         return res.status(500).json({ success: false, message: "Server error getting user services.", error: e.message });
+    }
+});
+
+// ============================================================
+// 9. GET /api/friends/shared-services
+// Retrieves previously shared services for the authenticated Resident
+// or Original Provider, synchronized with DeliveryAttendances & visit_statuses.
+// ============================================================
+function resolveSharedDeliveryStatus({ arrangementStatus, visitStatus, attendanceStatus }) {
+    const arrLower = (arrangementStatus || "").toString().trim().toLowerCase();
+    const visitLower = (visitStatus || "").toString().trim().toLowerCase();
+    const attLower = (attendanceStatus || "").toString().trim().toLowerCase();
+
+    if (arrLower === "cancelled" || visitLower === "alternative cancelled" || visitLower === "cancelled") {
+        return "Cancelled";
+    }
+    if (arrLower === "rejected" || arrLower === "declined" || visitLower === "alternative rejected") {
+        return "Rejected";
+    }
+    if (
+        visitLower === "completed" ||
+        attLower === "awaiting resident" ||
+        attLower === "confirmed" ||
+        attLower === "auto-confirmed"
+    ) {
+        return "Delivered";
+    }
+    if (
+        visitLower === "received" ||
+        visitLower === "arrived" ||
+        visitLower === "in progress" ||
+        arrLower === "accepted" ||
+        visitLower === "alternative assigned" ||
+        visitLower === "alternative accepted"
+    ) {
+        return "Delivery Pending";
+    }
+    return "Shared / Assigned";
+}
+
+router.get("/shared-services", async (req, res) => {
+    try {
+        const rawUserId = req.headers["x-user-id"] || req.query.user_id;
+        const currentUserId = parseInt(rawUserId, 10);
+        const requestedRole = (req.query.role || "").toString().trim().toUpperCase();
+
+        if (!currentUserId || isNaN(currentUserId)) {
+            return res.status(401).json({
+                success: false,
+                message: "Valid authenticated user ID is required."
+            });
+        }
+
+        const pool = await poolPromise;
+
+        const rnaQuery = await pool.request()
+            .input("user_id", sql.Int, currentUserId)
+            .input("role_filter", sql.NVarChar(20), requestedRole)
+            .query(`
+                SELECT
+                    rna.arrangement_id,
+                    rna.requester_user_id,
+                    rna.recipient_user_id,
+                    rna.service_request_id,
+                    CONVERT(varchar(10), rna.service_date, 120) AS service_date,
+                    rna.shift_title,
+                    rna.status AS arrangement_status,
+                    rna.created_at,
+                    sr.resident_id,
+                    sr.selected_days,
+                    s.name AS subservice_name,
+                    s.service_name AS service_name,
+                    u_res.user_name AS resident_name,
+                    u_res.user_image AS resident_image,
+                    sp.user_id AS original_provider_id,
+                    u_orig.user_name AS original_provider_name,
+                    u_orig.user_image AS original_provider_image,
+                    u_rec.user_name AS alternative_provider_name,
+                    u_rec.user_image AS alternative_provider_image,
+                    da.attendance_status
+                FROM ResidentNeighbourArrangements rna
+                INNER JOIN ServiceRequests sr ON rna.service_request_id = sr.request_id
+                INNER JOIN SubService s ON sr.sub_service_id = s.Id
+                INNER JOIN Users u_res ON sr.resident_id = u_res.user_id
+                OUTER APPLY (
+                    SELECT TOP 1 sp.provider_id, sp.user_id
+                    FROM ServiceProviders sp
+                    WHERE sp.provider_id = sr.provider_id
+                       OR (sp.user_id = sr.provider_id AND sp.subservice_id = sr.sub_service_id)
+                       OR sp.user_id = sr.provider_id
+                    ORDER BY CASE WHEN sp.provider_id = sr.provider_id THEN 0 ELSE 1 END, sp.provider_id DESC
+                ) sp
+                LEFT JOIN Users u_orig ON COALESCE(sp.user_id, sr.provider_id) = u_orig.user_id
+                INNER JOIN Users u_rec ON rna.recipient_user_id = u_rec.user_id
+                OUTER APPLY (
+                    SELECT TOP 1 attendance_status
+                    FROM DeliveryAttendances da
+                    WHERE da.request_id = rna.service_request_id
+                      AND da.delivery_date = rna.service_date
+                    ORDER BY da.attendance_id DESC
+                ) da
+                WHERE rna.requester_user_id = @user_id
+                  AND (
+                      @role_filter = ''
+                      OR (@role_filter = 'RESIDENT' AND sr.resident_id = @user_id)
+                      OR (@role_filter = 'PROVIDER' AND (sp.user_id = @user_id OR sr.provider_id = @user_id))
+                  )
+                ORDER BY rna.service_date DESC, rna.arrangement_id DESC
+            `);
+
+        const sharedRecords = [];
+        const seenKeys = new Set();
+
+        for (const r of rnaQuery.recordset) {
+            let parsed = {};
+            try {
+                if (r.selected_days && (r.selected_days.startsWith("{") || r.selected_days.startsWith("["))) {
+                    const tmp = JSON.parse(r.selected_days);
+                    parsed = Array.isArray(tmp) ? {} : (tmp || {});
+                }
+            } catch (_) {
+                parsed = {};
+            }
+
+            const vEntry = (parsed.visit_statuses && typeof parsed.visit_statuses === "object")
+                ? parsed.visit_statuses[r.service_date]
+                : null;
+            const rawVisitStatus = vEntry && vEntry.status ? vEntry.status : null;
+
+            const displayStatus = resolveSharedDeliveryStatus({
+                arrangementStatus: r.arrangement_status,
+                visitStatus: rawVisitStatus,
+                attendanceStatus: r.attendance_status,
+            });
+
+            const key = `${r.service_request_id}:${r.service_date}:${r.recipient_user_id}`;
+            if (seenKeys.has(key)) continue;
+            seenKeys.add(key);
+
+            sharedRecords.push({
+                arrangement_id: r.arrangement_id,
+                request_id: r.service_request_id,
+                service_date: r.service_date,
+                shift_title: r.shift_title || (vEntry && vEntry.shift_title) || "Morning",
+                service_name: r.service_name || r.subservice_name || "Service",
+                subservice_name: r.subservice_name || "",
+                resident_id: r.resident_id,
+                resident_name: r.resident_name || "Resident",
+                resident_image: r.resident_image || null,
+                original_provider_id: r.original_provider_id || null,
+                original_provider_name: r.original_provider_name || "Provider",
+                original_provider_image: r.original_provider_image || null,
+                alternative_provider_id: r.recipient_user_id,
+                alternative_provider_name: r.alternative_provider_name || "Alternative Provider",
+                alternative_provider_image: r.alternative_provider_image || null,
+                status: displayStatus,
+                raw_arrangement_status: r.arrangement_status,
+                raw_visit_status: rawVisitStatus,
+                attendance_status: r.attendance_status || null,
+                created_at: r.created_at ? new Date(r.created_at).toISOString() : null,
+            });
+        }
+
+        // Also include Provider-proposed alternatives stored directly in visit_statuses (not in ResidentNeighbourArrangements)
+        if (requestedRole === "PROVIDER") {
+            const provAltQuery = await pool.request()
+                .input("user_id", sql.Int, currentUserId)
+                .query(`
+                    SELECT
+                        sr.request_id,
+                        sr.resident_id,
+                        sr.selected_days,
+                        s.name AS subservice_name,
+                        s.service_name AS service_name,
+                        u_res.user_name AS resident_name,
+                        u_res.user_image AS resident_image,
+                        sp.user_id AS original_provider_id,
+                        u_orig.user_name AS original_provider_name,
+                        u_orig.user_image AS original_provider_image
+                    FROM ServiceRequests sr
+                    INNER JOIN SubService s ON sr.sub_service_id = s.Id
+                    INNER JOIN Users u_res ON sr.resident_id = u_res.user_id
+                    OUTER APPLY (
+                        SELECT TOP 1 sp.provider_id, sp.user_id
+                        FROM ServiceProviders sp
+                        WHERE sp.provider_id = sr.provider_id
+                           OR (sp.user_id = sr.provider_id AND sp.subservice_id = sr.sub_service_id)
+                           OR sp.user_id = sr.provider_id
+                        ORDER BY CASE WHEN sp.provider_id = sr.provider_id THEN 0 ELSE 1 END, sp.provider_id DESC
+                    ) sp
+                    LEFT JOIN Users u_orig ON COALESCE(sp.user_id, sr.provider_id) = u_orig.user_id
+                    WHERE (sp.user_id = @user_id OR sr.provider_id = @user_id)
+                      AND (
+                          sr.selected_days LIKE '%"proposed_provider_id"%'
+                          OR sr.selected_days LIKE '%"alternative_provider_id"%'
+                      )
+                `);
+
+            const altUserIds = new Set();
+            const parsedRows = [];
+            for (const row of provAltQuery.recordset) {
+                let parsed = {};
+                try {
+                    if (row.selected_days && row.selected_days.startsWith("{")) {
+                        parsed = JSON.parse(row.selected_days);
+                    }
+                } catch (_) {
+                    parsed = {};
+                }
+                const visitStatuses = (parsed.visit_statuses && typeof parsed.visit_statuses === "object")
+                    ? parsed.visit_statuses
+                    : {};
+                for (const [dStr, v] of Object.entries(visitStatuses)) {
+                    if (!v || typeof v !== "object") continue;
+                    const altId = v.alternative_provider_id || v.proposed_provider_id || v.alternative_user_id;
+                    if (!altId || Number(altId) === currentUserId) continue;
+                    const key = `${row.request_id}:${dStr}:${altId}`;
+                    if (seenKeys.has(key)) continue;
+                    seenKeys.add(key);
+                    altUserIds.add(Number(altId));
+                    parsedRows.push({ row, dStr, v, altId: Number(altId) });
+                }
+            }
+
+            const altUsersMap = new Map();
+            if (altUserIds.size > 0) {
+                const uRes = await pool.request().query(`
+                    SELECT user_id, user_name, user_image
+                    FROM Users
+                    WHERE user_id IN (${Array.from(altUserIds).join(",")})
+                `);
+                for (const u of uRes.recordset) {
+                    altUsersMap.set(Number(u.user_id), u);
+                }
+            }
+
+            for (const { row, dStr, v, altId } of parsedRows) {
+                const altUser = altUsersMap.get(altId);
+                const attRes = await pool.request()
+                    .input("req_id", sql.Int, row.request_id)
+                    .input("ddate", sql.Date, dStr)
+                    .query(`
+                        SELECT TOP 1 attendance_status
+                        FROM DeliveryAttendances
+                        WHERE request_id = @req_id AND delivery_date = @ddate
+                        ORDER BY attendance_id DESC
+                    `);
+                const attStatus = attRes.recordset[0] ? attRes.recordset[0].attendance_status : null;
+                sharedRecords.push({
+                    arrangement_id: v.arrangement_id || null,
+                    request_id: row.request_id,
+                    service_date: dStr,
+                    shift_title: v.shift_title || "Morning",
+                    service_name: row.service_name || row.subservice_name || "Service",
+                    subservice_name: row.subservice_name || "",
+                    resident_id: row.resident_id,
+                    resident_name: row.resident_name || "Resident",
+                    resident_image: row.resident_image || null,
+                    original_provider_id: row.original_provider_id || null,
+                    original_provider_name: row.original_provider_name || "Provider",
+                    original_provider_image: row.original_provider_image || null,
+                    alternative_provider_id: altId,
+                    alternative_provider_name: (altUser && altUser.user_name) || v.proposed_alternative_provider_name || v.alternative_user_name || "Alternative Provider",
+                    alternative_provider_image: (altUser && altUser.user_image) || null,
+                    status: resolveSharedDeliveryStatus({
+                        arrangementStatus: null,
+                        visitStatus: v.status,
+                        attendanceStatus: attStatus,
+                    }),
+                    raw_arrangement_status: null,
+                    raw_visit_status: v.status || null,
+                    attendance_status: attStatus,
+                    created_at: v.assigned_at || v.updated_at || null,
+                });
+            }
+        }
+
+        sharedRecords.sort((a, b) => (b.service_date || "").localeCompare(a.service_date || ""));
+
+        return res.status(200).json({
+            success: true,
+            count: sharedRecords.length,
+            shared_services: sharedRecords,
+        });
+    } catch (e) {
+        console.error("Get shared services error:", e);
+        return res.status(500).json({
+            success: false,
+            message: "Server error getting shared services.",
+            error: e.message
+        });
     }
 });
 

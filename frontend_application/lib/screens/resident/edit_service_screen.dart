@@ -1,12 +1,32 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import '../../services/api_service.dart';
+import '../../services/app_clock_service.dart';
 import '../../services/global.dart';
+
+typedef EditServiceApiGet = Future<dynamic> Function(
+  String endpoint, {
+  Map<String, String>? queryParameters,
+  Map<String, String>? headers,
+});
+
+typedef EditServiceApiPut = Future<dynamic> Function(
+  String endpoint, {
+  Map<String, dynamic>? body,
+  Map<String, String>? headers,
+});
 
 class EditServiceScreen extends StatefulWidget {
   final Map<String, dynamic> service;
+  final EditServiceApiGet? apiGet;
+  final EditServiceApiPut? apiPut;
 
-  const EditServiceScreen({super.key, required this.service});
+  const EditServiceScreen({
+    super.key,
+    required this.service,
+    this.apiGet,
+    this.apiPut,
+  });
 
   @override
   State<EditServiceScreen> createState() => _EditServiceScreenState();
@@ -34,82 +54,165 @@ class _EditServiceScreenState extends State<EditServiceScreen> {
   final TextEditingController oneTimeQtyController =
       TextEditingController(text: '1');
   final Set<String> oneTimeShifts = {'Morning'};
+  TimeOfDay? availabilityStartTime;
 
+  late Map<String, dynamic> _activeService;
+  bool isLoadingDetails = false;
   bool isSaving = false;
 
   @override
   void initState() {
     super.initState();
+    _activeService = Map<String, dynamic>.from(widget.service);
     _initializeData();
+    _refreshFromServer();
+  }
+
+  TimeOfDay? _parseTimeOfDay(dynamic raw) {
+    if (raw == null) return null;
+    final s = raw.toString().trim();
+    if (s.isEmpty || s.toLowerCase() == 'null') return null;
+    final m = RegExp(r'^(\d{1,2}):(\d{2})').firstMatch(s);
+    if (m == null) return null;
+    final h = int.tryParse(m.group(1)!);
+    final min = int.tryParse(m.group(2)!);
+    if (h == null || min == null || h < 0 || h > 23 || min < 0 || min > 59) {
+      return null;
+    }
+    return TimeOfDay(hour: h, minute: min);
+  }
+
+  String _formatTimeHhMm(TimeOfDay t) =>
+      '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
+
+  TimeOfDay _addOneHour(TimeOfDay t) =>
+      TimeOfDay(hour: (t.hour + 1) % 24, minute: t.minute);
+
+  String _formatTime12h(TimeOfDay t) {
+    final h12 = t.hour % 12 == 0 ? 12 : t.hour % 12;
+    final amPm = t.hour >= 12 ? 'PM' : 'AM';
+    final mm = t.minute.toString().padLeft(2, '0');
+    return '$h12:$mm $amPm';
+  }
+
+  String _canonicalShift(String raw) {
+    final lower = raw.trim().toLowerCase();
+    if (lower.contains('afternoon')) return 'Afternoon';
+    if (lower.contains('evening')) return 'Evening';
+    return 'Morning';
+  }
+
+  Future<void> _refreshFromServer() async {
+    final userId = currentUser?.userId;
+    final reqId = _activeService['request_id'];
+    if (userId == null || reqId == null) return;
+
+    setState(() => isLoadingDetails = true);
+    try {
+      final getter = widget.apiGet ?? ApiService.get;
+      final res = await getter('/api/resident/services/$userId');
+      if (!mounted) return;
+      final list = res is Map ? res['services'] : null;
+      if (list is List) {
+        final match = list.whereType<Map>().firstWhere(
+              (s) => s['request_id']?.toString() == reqId.toString(),
+              orElse: () => <String, dynamic>{},
+            );
+        if (match.isNotEmpty) {
+          setState(() {
+            _activeService = Map<String, dynamic>.from(match);
+            _initializeData();
+          });
+        }
+      }
+    } catch (_) {
+      // Keep initial widget.service data if offline/mocked
+    } finally {
+      if (mounted) setState(() => isLoadingDetails = false);
+    }
   }
 
   void _initializeData() {
-    final serviceType = (widget.service['service_type'] ?? '').toString().toLowerCase();
+    final serviceType =
+        (_activeService['service_type'] ?? '').toString().toLowerCase();
     isOneTime = serviceType == 'one-time' || serviceType == 'onetime';
 
-    // Initialize regular weekday maps
     for (final day in weekDays) {
       selectedDays[day] = false;
       selectedShifts[day] = {'Morning'};
-      quantityControllers[day] = TextEditingController(text: '1');
+      if (!quantityControllers.containsKey(day)) {
+        quantityControllers[day] = TextEditingController(text: '1');
+      } else {
+        quantityControllers[day]!.text = '1';
+      }
     }
 
-    // Parse existing schedule
-    final rawSchedule = widget.service['schedule'];
-    List scheduleList = [];
-    if (rawSchedule is List) {
-      scheduleList = rawSchedule;
-    } else if (rawSchedule is String) {
+    // Parse existing schedule whether List, Map['days'], or JSON string
+    final rawSchedule =
+        _activeService['schedule'] ?? _activeService['selected_days'];
+    dynamic decoded = rawSchedule;
+    if (rawSchedule is String && rawSchedule.trim().isNotEmpty) {
       try {
-        scheduleList = jsonDecode(rawSchedule);
+        decoded = jsonDecode(rawSchedule);
       } catch (_) {}
+    }
+    List scheduleList = [];
+    if (decoded is List) {
+      scheduleList = decoded;
+    } else if (decoded is Map && decoded['days'] is List) {
+      scheduleList = decoded['days'] as List;
     }
 
     if (isOneTime) {
-      // Parse one-time date & shift/quantity
-      final sDateStr = widget.service['start_date']?.toString();
+      final sDateStr = _activeService['start_date']?.toString();
       if (sDateStr != null && sDateStr.isNotEmpty) {
         try {
           oneTimeDate = DateTime.parse(sDateStr);
         } catch (_) {}
       }
-      if (scheduleList.isNotEmpty) {
-        final item = scheduleList[0];
+      if (scheduleList.isNotEmpty && scheduleList[0] is Map) {
+        final item = scheduleList[0] as Map;
         oneTimeQtyController.text = item['quantity']?.toString() ?? '1';
         final shifts = item['shifts'];
         if (shifts is List && shifts.isNotEmpty) {
           oneTimeShifts.clear();
           for (final s in shifts) {
             if (s is Map && s['title'] != null) {
-              oneTimeShifts.add(s['title'].toString());
+              oneTimeShifts.add(_canonicalShift(s['title'].toString()));
             } else if (s != null) {
-              oneTimeShifts.add(s.toString());
+              oneTimeShifts.add(_canonicalShift(s.toString()));
             }
           }
+          if (oneTimeShifts.isEmpty) oneTimeShifts.add('Morning');
         }
       }
     } else {
-      // Preselect the days already saved for that regular service
       for (final item in scheduleList) {
         if (item is Map) {
-          final dayTitle = item['day_title']?.toString();
-          if (dayTitle != null && weekDays.contains(dayTitle)) {
-            selectedDays[dayTitle] = true;
-            quantityControllers[dayTitle]?.text =
+          final rawDay = item['day_title']?.toString().trim() ?? '';
+          final matchedDay = weekDays.firstWhere(
+            (d) => d.toLowerCase() == rawDay.toLowerCase(),
+            orElse: () => '',
+          );
+          if (matchedDay.isNotEmpty) {
+            selectedDays[matchedDay] = true;
+            quantityControllers[matchedDay]?.text =
                 item['quantity']?.toString() ?? '1';
 
             final shifts = item['shifts'];
             if (shifts is List && shifts.isNotEmpty) {
-              selectedShifts[dayTitle]?.clear();
+              selectedShifts[matchedDay]?.clear();
               for (final s in shifts) {
                 if (s is Map && s['title'] != null) {
-                  selectedShifts[dayTitle]?.add(s['title'].toString());
+                  selectedShifts[matchedDay]!
+                      .add(_canonicalShift(s['title'].toString()));
                 } else if (s != null) {
-                  selectedShifts[dayTitle]?.add(s.toString());
+                  selectedShifts[matchedDay]!
+                      .add(_canonicalShift(s.toString()));
                 }
               }
-              if (selectedShifts[dayTitle]!.isEmpty) {
-                selectedShifts[dayTitle]!.add('Morning');
+              if (selectedShifts[matchedDay]!.isEmpty) {
+                selectedShifts[matchedDay]!.add('Morning');
               }
             }
           }
@@ -117,10 +220,42 @@ class _EditServiceScreenState extends State<EditServiceScreen> {
       }
     }
 
-    // Pre-populate notes/extra instructions
-    final notesVal = widget.service['extra_details'];
-    if (notesVal != null) {
+    availabilityStartTime =
+        _parseTimeOfDay(_activeService['availability_start_time']) ??
+            (decoded is Map
+                ? _parseTimeOfDay(decoded['availability_start_time'])
+                : null);
+
+    final notesVal = _activeService['extra_details'] ??
+        (decoded is Map ? decoded['extra_details'] : null);
+    if (notesVal != null && notesVal.toString().toLowerCase() != 'null') {
       notesController.text = notesVal.toString();
+    }
+  }
+
+  Future<void> _pickOneTimeDate() async {
+    final now = AppClockService.instance.now;
+    final initial = oneTimeDate != null && !oneTimeDate!.isBefore(now)
+        ? oneTimeDate!
+        : now.add(const Duration(days: 1));
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: initial,
+      firstDate: now,
+      lastDate: now.add(const Duration(days: 90)),
+    );
+    if (picked != null && mounted) {
+      setState(() => oneTimeDate = picked);
+    }
+  }
+
+  Future<void> _pickAvailabilityStartTime() async {
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: availabilityStartTime ?? const TimeOfDay(hour: 6, minute: 0),
+    );
+    if (picked != null && mounted) {
+      setState(() => availabilityStartTime = picked);
     }
   }
 
@@ -199,13 +334,16 @@ class _EditServiceScreenState extends State<EditServiceScreen> {
     setState(() => isSaving = true);
 
     try {
-      final res = await ApiService.put(
+      final putter = widget.apiPut ?? ApiService.put;
+      final res = await putter(
         '/api/resident/requests/$requestId',
         headers: {'x-user-id': userId.toString()},
         body: {
           'resident_id': userId,
           'schedule': schedule,
           'notes': notesController.text.trim(),
+          if (availabilityStartTime != null)
+            'availability_start_time': _formatTimeHhMm(availabilityStartTime!),
           if (isOneTime && oneTimeDate != null)
             'start_date':
                 '${oneTimeDate!.year}-${oneTimeDate!.month.toString().padLeft(2, '0')}-${oneTimeDate!.day.toString().padLeft(2, '0')}',
@@ -245,10 +383,10 @@ class _EditServiceScreenState extends State<EditServiceScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final serviceName = widget.service['service_name'] ?? 'Service';
-    final subserviceName = widget.service['subservice_name'] ?? '';
-    final unit = widget.service['unit'] ?? widget.service['price_unit'] ?? 'unit';
-    final providerPrice = widget.service['service_price'] ?? widget.service['price'];
+    final serviceName = _activeService['service_name'] ?? 'Service';
+    final subserviceName = _activeService['subservice_name'] ?? '';
+    final unit = _activeService['unit'] ?? _activeService['price_unit'] ?? 'unit';
+    final providerPrice = _activeService['service_price'] ?? _activeService['price'];
 
     return Scaffold(
       backgroundColor: Colors.white,
@@ -315,28 +453,32 @@ class _EditServiceScreenState extends State<EditServiceScreen> {
           // ----------------------------------------------------
           if (isOneTime) ...[
             const Text(
-              'Service Date (Preserved)',
+              'Service Date',
               style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
             ),
             const SizedBox(height: 8),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-              decoration: BoxDecoration(
-                border: Border.all(color: Colors.grey.shade400),
-                borderRadius: BorderRadius.circular(8),
-                color: Colors.grey.shade100,
-              ),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(
-                    oneTimeDate != null
-                        ? '${oneTimeDate!.day}/${oneTimeDate!.month}/${oneTimeDate!.year}'
-                        : 'Scheduled Date',
-                    style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
-                  ),
-                  const Icon(Icons.event_available, color: Colors.blue),
-                ],
+            InkWell(
+              onTap: _pickOneTimeDate,
+              borderRadius: BorderRadius.circular(8),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+                decoration: BoxDecoration(
+                  border: Border.all(color: Colors.grey.shade400),
+                  borderRadius: BorderRadius.circular(8),
+                  color: Colors.grey.shade50,
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      oneTimeDate != null
+                          ? '${oneTimeDate!.day}/${oneTimeDate!.month}/${oneTimeDate!.year}'
+                          : 'Select Date',
+                      style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+                    ),
+                    const Icon(Icons.event_available, color: Colors.blue),
+                  ],
+                ),
               ),
             ),
             const SizedBox(height: 16),
@@ -416,27 +558,30 @@ class _EditServiceScreenState extends State<EditServiceScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    CheckboxListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: Text(
-                        day,
-                        style: TextStyle(
-                          fontWeight: selectedDays[day] == true
-                              ? FontWeight.bold
-                              : FontWeight.normal,
-                          color: selectedDays[day] == true
-                              ? Colors.blue.shade900
-                              : Colors.black87,
+                    Material(
+                      type: MaterialType.transparency,
+                      child: CheckboxListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(
+                          day,
+                          style: TextStyle(
+                            fontWeight: selectedDays[day] == true
+                                ? FontWeight.bold
+                                : FontWeight.normal,
+                            color: selectedDays[day] == true
+                                ? Colors.blue.shade900
+                                : Colors.black87,
+                          ),
                         ),
+                        value: selectedDays[day],
+                        onChanged: (value) => setState(() {
+                          selectedDays[day] = value ?? false;
+                          if (value != true) selectedShifts[day]!.clear();
+                          if (value == true && selectedShifts[day]!.isEmpty) {
+                            selectedShifts[day]!.add('Morning');
+                          }
+                        }),
                       ),
-                      value: selectedDays[day],
-                      onChanged: (value) => setState(() {
-                        selectedDays[day] = value ?? false;
-                        if (value != true) selectedShifts[day]!.clear();
-                        if (value == true && selectedShifts[day]!.isEmpty) {
-                          selectedShifts[day]!.add('Morning');
-                        }
-                      }),
                     ),
                     if (selectedDays[day] == true) ...[
                       const SizedBox(height: 4),
@@ -482,6 +627,54 @@ class _EditServiceScreenState extends State<EditServiceScreen> {
               ),
             ),
           ],
+
+          const SizedBox(height: 16),
+          const Text(
+            'Your 1-Hour Availability Window',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 4),
+          const Text(
+            'Select your start time. End time is automatically set to 1 hour later.',
+            style: TextStyle(fontSize: 12.5, color: Colors.black54),
+          ),
+          const SizedBox(height: 8),
+          InkWell(
+            onTap: _pickAvailabilityStartTime,
+            borderRadius: BorderRadius.circular(10),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              decoration: BoxDecoration(
+                color: Colors.blue.shade50,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: Colors.blue.shade200),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.access_time, color: Colors.blue),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      availabilityStartTime != null
+                          ? '${_formatTime12h(availabilityStartTime!)} – ${_formatTime12h(_addOneHour(availabilityStartTime!))} (1 hr)'
+                          : 'Tap to select 1-hour availability window',
+                      style: const TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  const Text(
+                    'Change',
+                    style: TextStyle(
+                      color: Colors.blue,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
 
           const SizedBox(height: 16),
           const Text(

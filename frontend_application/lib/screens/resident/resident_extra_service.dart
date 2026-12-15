@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 
 import '../../services/api_service.dart';
+import '../../services/app_clock_service.dart';
 import '../../services/global.dart';
 
 typedef ResidentExtraApiPost = Future<dynamic> Function(
@@ -129,7 +130,7 @@ class _ResidentExtraServiceScreenState
   void initState() {
     super.initState();
     activeService = Map<String, dynamic>.from(widget.service);
-    final today = DateUtils.dateOnly(DateTime.now());
+    final today = DateUtils.dateOnly(AppClockService.instance.now);
     displayedMonth = DateTime(today.year, today.month);
     _resolveMissingDetails();
   }
@@ -162,7 +163,7 @@ class _ResidentExtraServiceScreenState
     }
   }
 
-  DateTime get _today => DateUtils.dateOnly(DateTime.now());
+  DateTime get _today => DateUtils.dateOnly(AppClockService.instance.now);
 
   String _dateKey(DateTime date) =>
       '${date.year.toString().padLeft(4, '0')}-'

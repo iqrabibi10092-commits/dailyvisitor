@@ -1,7 +1,149 @@
 const express = require("express");
 const { sql, poolPromise } = require("../db");
+const {
+    normalizeExtraDates,
+    computeExtraGroupSummary,
+    getDayNameFromYmd,
+    formatReadableExtraDate,
+} = require("../utils/extra_dates_helper");
 
 const router = express.Router();
+
+async function processExtraDateDecision({ pool, requestId, providerUserId, requestRecord, targetDate, decision }) {
+    const cleanTargetDate = String(targetDate || "").trim().slice(0, 10);
+    const transaction = new sql.Transaction(pool);
+    try {
+        await transaction.begin();
+
+        const srRes = await new sql.Request(transaction)
+            .input("req_id", sql.Int, requestId)
+            .query(`
+                SELECT request_id, resident_id, status, selected_days
+                FROM ServiceRequests WITH (UPDLOCK, HOLDLOCK)
+                WHERE request_id = @req_id
+            `);
+
+        if (srRes.recordset.length === 0) {
+            await transaction.rollback();
+            return { statusCode: 404, body: { success: false, message: "Service request not found." } };
+        }
+
+        const sr = srRes.recordset[0];
+        let parsed = {};
+        try {
+            if (sr.selected_days && sr.selected_days.startsWith("{")) {
+                parsed = JSON.parse(sr.selected_days);
+            }
+        } catch (_) {
+            parsed = {};
+        }
+
+        const normalizedDates = normalizeExtraDates(parsed.selected_dates, sr.status || "Pending");
+        const targetIdx = normalizedDates.findIndex((d) => d.date === cleanTargetDate);
+        if (targetIdx === -1) {
+            await transaction.rollback();
+            return {
+                statusCode: 404,
+                body: { success: false, message: `Requested date ${cleanTargetDate} was not found in this extra service request.` }
+            };
+        }
+
+        const currentDateStatus = normalizedDates[targetIdx].status;
+        if (currentDateStatus !== "Pending") {
+            await transaction.rollback();
+            return {
+                statusCode: 400,
+                body: {
+                    success: false,
+                    message: `Requested date ${cleanTargetDate} has already been ${currentDateStatus.toLowerCase()}.`
+                }
+            };
+        }
+
+        const nowIso = new Date().toISOString();
+        normalizedDates[targetIdx] = {
+            ...normalizedDates[targetIdx],
+            status: decision,
+            responded_at: nowIso,
+            responded_by_user_id: providerUserId,
+        };
+        parsed.selected_dates = normalizedDates;
+
+        const summary = computeExtraGroupSummary(normalizedDates);
+
+        await new sql.Request(transaction)
+            .input("req_id", sql.Int, requestId)
+            .input("sd", sql.NVarChar(sql.MAX), JSON.stringify(parsed))
+            .input("status", sql.NVarChar(20), summary.parent_sql_status)
+            .query(`
+                UPDATE ServiceRequests
+                SET selected_days = @sd,
+                    status = @status
+                WHERE request_id = @req_id
+            `);
+
+        const dayName = normalizedDates[targetIdx].day_name || getDayNameFromYmd(cleanTargetDate);
+        const readableDate = formatReadableExtraDate(cleanTargetDate);
+        const subName = requestRecord.subservice_name || "service";
+        const isAccepted = decision === "Accepted";
+
+        const notifType = isAccepted ? "RequestAccepted" : "RequestRejected";
+        const notifTitle = isAccepted ? "Extra Service Accepted" : "Extra Service Rejected";
+        const notifMsg = isAccepted
+            ? `Your extra ${subName} request for ${dayName}, ${readableDate} has been accepted and added to your schedule.`
+            : `Your extra ${subName} request for ${dayName}, ${readableDate} has been rejected.`;
+
+        await new sql.Request(transaction)
+            .input("user_id", sql.Int, sr.resident_id)
+            .input("request_id", sql.Int, requestId)
+            .input("service_date", sql.Date, cleanTargetDate)
+            .input("notification_type", sql.NVarChar(30), notifType)
+            .input("title", sql.NVarChar(100), notifTitle)
+            .input("message", sql.NVarChar(500), notifMsg)
+            .input("sender_user_id", sql.Int, providerUserId)
+            .query(`
+                IF NOT EXISTS (
+                    SELECT 1 FROM Notifications
+                    WHERE user_id = @user_id
+                      AND request_id = @request_id
+                      AND service_date = @service_date
+                      AND notification_type = @notification_type
+                )
+                BEGIN
+                    INSERT INTO Notifications (
+                        user_id, request_id, notification_type, title, message,
+                        is_read, created_at, service_date, sender_user_id
+                    )
+                    VALUES (
+                        @user_id, @request_id, @notification_type, @title, @message,
+                        0, CURRENT_TIMESTAMP, @service_date, @sender_user_id
+                    )
+                END
+            `);
+
+        await transaction.commit();
+
+        return {
+            statusCode: 200,
+            body: {
+                success: true,
+                message: isAccepted
+                    ? `Extra service for ${dayName}, ${readableDate} accepted.`
+                    : `Extra service for ${dayName}, ${readableDate} rejected.`,
+                request_id: requestId,
+                date: cleanTargetDate,
+                date_status: decision,
+                status: summary.parent_sql_status,
+                group_status: summary.group_status,
+                counts: summary,
+                selected_dates: normalizedDates,
+            }
+        };
+    } catch (err) {
+        try { await transaction.rollback(); } catch (_) {}
+        throw err;
+    }
+}
 
 // ============================================================
 // Helper: Check Request & Provider Ownership
@@ -42,9 +184,22 @@ async function verifyRequestAndOwnership(pool, requestId, providerUserId) {
         return { error: { status: 403, message: "You are not authorized to decide on this service request." } };
     }
 
-    // Status check: must currently be Pending
+    // Status check: must currently be Pending (or an Extra request with remaining Pending dates)
+    let hasPendingExtraDates = false;
+    try {
+        if (requestRecord.selected_days && requestRecord.selected_days.startsWith("{")) {
+            const parsed = JSON.parse(requestRecord.selected_days);
+            if (parsed.request_kind === "Extra" && Array.isArray(parsed.selected_dates)) {
+                const normDates = normalizeExtraDates(parsed.selected_dates, requestRecord.status || "Pending");
+                hasPendingExtraDates = normDates.some((d) => d.status === "Pending");
+            }
+        }
+    } catch (_) {
+        hasPendingExtraDates = false;
+    }
+
     const currentStatus = (requestRecord.status || "").trim().toLowerCase();
-    if (currentStatus !== "pending") {
+    if (currentStatus !== "pending" && !hasPendingExtraDates) {
         return {
             error: {
                 status: 400,
@@ -93,13 +248,40 @@ const acceptProviderServiceRequestHandler = async (req, res) => {
 
     // Determine request kind (regular vs extra)
     let isExtra = false;
+    let parsedSelectedDates = [];
     try {
         if (requestRecord.selected_days && requestRecord.selected_days.startsWith("{")) {
             const parsed = JSON.parse(requestRecord.selected_days);
             isExtra = parsed.request_kind === "Extra";
+            if (Array.isArray(parsed.selected_dates)) {
+                parsedSelectedDates = parsed.selected_dates;
+            }
         }
     } catch (e) {
         isExtra = false;
+    }
+
+    const requestedDate = req.body.date || req.body.service_date || null;
+    if (isExtra && (requestedDate || parsedSelectedDates.length === 1)) {
+        const targetDate = requestedDate || (typeof parsedSelectedDates[0] === "string"
+            ? parsedSelectedDates[0]
+            : parsedSelectedDates[0]?.date);
+        if (targetDate) {
+            try {
+                const outcome = await processExtraDateDecision({
+                    pool,
+                    requestId,
+                    providerUserId,
+                    requestRecord,
+                    targetDate,
+                    decision: "Accepted",
+                });
+                return res.status(outcome.statusCode).json(outcome.body);
+            } catch (err) {
+                console.error("Accept extra service date error:", err);
+                return res.status(500).json({ success: false, message: "Server error while accepting extra service date." });
+            }
+        }
     }
 
     // Execute atomic update and notification in transaction
@@ -228,6 +410,43 @@ const rejectProviderServiceRequestHandler = async (req, res) => {
     const { error, requestRecord } = await verifyRequestAndOwnership(pool, requestId, providerUserId);
     if (error) {
         return res.status(error.status).json({ success: false, message: error.message });
+    }
+
+    let isExtra = false;
+    let parsedSelectedDates = [];
+    try {
+        if (requestRecord.selected_days && requestRecord.selected_days.startsWith("{")) {
+            const parsed = JSON.parse(requestRecord.selected_days);
+            isExtra = parsed.request_kind === "Extra";
+            if (Array.isArray(parsed.selected_dates)) {
+                parsedSelectedDates = parsed.selected_dates;
+            }
+        }
+    } catch (_) {
+        isExtra = false;
+    }
+
+    const requestedDate = req.body.date || req.body.service_date || null;
+    if (isExtra && (requestedDate || parsedSelectedDates.length === 1)) {
+        const targetDate = requestedDate || (typeof parsedSelectedDates[0] === "string"
+            ? parsedSelectedDates[0]
+            : parsedSelectedDates[0]?.date);
+        if (targetDate) {
+            try {
+                const outcome = await processExtraDateDecision({
+                    pool,
+                    requestId,
+                    providerUserId,
+                    requestRecord,
+                    targetDate,
+                    decision: "Rejected",
+                });
+                return res.status(outcome.statusCode).json(outcome.body);
+            } catch (err) {
+                console.error("Reject extra service date error:", err);
+                return res.status(500).json({ success: false, message: "Server error while rejecting extra service date." });
+            }
+        }
     }
 
     // Execute atomic update and notification in transaction

@@ -193,10 +193,89 @@ function filterDayShiftsByProviderConfig(
     }));
 }
 
+function parseTimeToMinutes(rawTime) {
+    if (rawTime === undefined || rawTime === null) return null;
+    const str = rawTime.toString().trim();
+    if (!str) return null;
+
+    // 12-hour format e.g. "6:00 AM", "12:30 PM"
+    const amPmMatch = str.match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*(AM|PM)$/i);
+    if (amPmMatch) {
+        let h = parseInt(amPmMatch[1], 10);
+        const m = parseInt(amPmMatch[2], 10);
+        const meridiem = amPmMatch[3].toUpperCase();
+        if (h < 1 || h > 12 || m < 0 || m > 59) return null;
+        if (meridiem === "AM") {
+            if (h === 12) h = 0;
+        } else {
+            if (h !== 12) h += 12;
+        }
+        return h * 60 + m;
+    }
+
+    // 24-hour format e.g. "06:00", "17:30", "06:00:00"
+    const h24Match = str.match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
+    if (h24Match) {
+        const h = parseInt(h24Match[1], 10);
+        const m = parseInt(h24Match[2], 10);
+        if (h < 0 || h > 23 || m < 0 || m > 59) return null;
+        return h * 60 + m;
+    }
+
+    return null;
+}
+
+function formatMinutesToHhMm(totalMinutes) {
+    const wrapped = ((totalMinutes % 1440) + 1440) % 1440;
+    const h = Math.floor(wrapped / 60);
+    const m = wrapped % 60;
+    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+}
+
+/**
+ * Computes a fixed 1-hour availability window from a start time string.
+ * Always enforces end = start + 60 minutes.
+ */
+function computeOneHourWindow(rawStartTime) {
+    const startMin = parseTimeToMinutes(rawStartTime);
+    if (startMin === null) return null;
+    const endMin = startMin + 60;
+    return {
+        start_time: formatMinutesToHhMm(startMin),
+        end_time: formatMinutesToHhMm(endMin),
+        start_minutes: startMin,
+        end_minutes: endMin
+    };
+}
+
+/**
+ * Mandatory full-containment check:
+ * resident_start >= provider_shift_start AND resident_end <= provider_shift_end.
+ * Partial overlap NEVER qualifies.
+ */
+function isWindowContainedInShift(resStartTime, resEndTime, provStartTime, provEndTime) {
+    const rStart = typeof resStartTime === "number" ? resStartTime : parseTimeToMinutes(resStartTime);
+    let rEnd = typeof resEndTime === "number" ? resEndTime : parseTimeToMinutes(resEndTime);
+    const pStart = typeof provStartTime === "number" ? provStartTime : parseTimeToMinutes(provStartTime);
+    let pEnd = typeof provEndTime === "number" ? provEndTime : parseTimeToMinutes(provEndTime);
+
+    if (rStart === null || rEnd === null || pStart === null || pEnd === null) {
+        return false;
+    }
+    if (pEnd <= pStart) pEnd += 1440;
+    if (rEnd <= rStart) rEnd += 1440;
+
+    return rStart >= pStart && rEnd <= pEnd;
+}
+
 module.exports = {
     normalizeShiftKey,
     canonicalShiftTitle,
     defaultTimesForShift,
     fetchProviderOfferedShiftsMap,
-    filterDayShiftsByProviderConfig
+    filterDayShiftsByProviderConfig,
+    parseTimeToMinutes,
+    formatMinutesToHhMm,
+    computeOneHourWindow,
+    isWindowContainedInShift
 };

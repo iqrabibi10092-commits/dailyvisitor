@@ -5,6 +5,7 @@ import '../../models/resident_service_model.dart';
 import '../../services/api_service.dart';
 import '../../services/global.dart';
 import '../../widgets/profile_avatar.dart';
+import '../../widgets/user_reputation_sheet.dart';
 
 typedef ResidentProviderSearchApiPost = Future<dynamic> Function(
   String endpoint, {
@@ -80,6 +81,9 @@ class _ResidentSearchProvidersState extends State<ResidentSearchProviders> {
           'resident_id': resident.userId,
           'subservice_id': widget.service.subserviceId,
           'schedule': widget.service.schedule,
+          if (widget.service.availabilityStartTime != null &&
+              widget.service.availabilityStartTime!.isNotEmpty)
+            'availability_start_time': widget.service.availabilityStartTime,
         },
       );
       final data = result['providers'];
@@ -94,6 +98,10 @@ class _ResidentSearchProvidersState extends State<ResidentSearchProviders> {
             .map((entry) => Map<String, dynamic>.from(entry))
             .toList();
         final availableTime = formatProviderScheduleSummary(schedule);
+        final avgRating =
+            double.tryParse(item['average_rating']?.toString() ?? '0') ?? 0.0;
+        final totalRatings =
+            int.tryParse(item['total_ratings']?.toString() ?? '0') ?? 0;
         return ResidentProviderModel(
           providerId: int.parse(item['provider_id'].toString()),
           userId: int.parse(item['user_id'].toString()),
@@ -102,12 +110,16 @@ class _ResidentSearchProvidersState extends State<ResidentSearchProviders> {
           subService: item['subservice_name']?.toString() ?? '',
           distance:
               '${double.parse(item['distance_km'].toString()).toStringAsFixed(1)} km',
-          rating: '—',
+          rating: totalRatings > 0
+              ? '${avgRating.toStringAsFixed(1)} ($totalRatings)'
+              : '—',
           price: 'Rs. ${item['unit_price']}',
           availableTime: availableTime,
-          feedback: '',
+          feedback: item['latest_review_comment']?.toString() ?? '',
           providerImage: (item['provider_image'] ?? item['user_image'])
               ?.toString(),
+          averageRating: avgRating,
+          totalRatings: totalRatings,
           schedule: schedule,
         );
       }).toList();
@@ -227,6 +239,9 @@ class _ResidentSearchProvidersState extends State<ResidentSearchProviders> {
           'schedule': widget.service.schedule,
           'price': widget.service.price,
           'start_date': widget.serviceDate,
+          if (widget.service.availabilityStartTime != null &&
+              widget.service.availabilityStartTime!.isNotEmpty)
+            'availability_start_time': widget.service.availabilityStartTime,
         },
       );
       if (!mounted) return;
@@ -625,6 +640,19 @@ class _ResidentSearchProvidersState extends State<ResidentSearchProviders> {
                 ),
               ],
             ),
+            if (provider.feedback.trim().isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Text(
+                '"${provider.feedback.trim()}"',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontStyle: FontStyle.italic,
+                  color: Colors.grey.shade700,
+                ),
+              ),
+            ],
 
             const SizedBox(height: 10),
             const Divider(height: 1, color: Color(0xFFF1F5F9)),
@@ -663,9 +691,17 @@ class _ResidentSearchProvidersState extends State<ResidentSearchProviders> {
                     ],
                   ),
                 ),
-                if (provider.rating.isNotEmpty && provider.rating != '—') ...[
-                  const SizedBox(width: 8),
-                  Container(
+                const SizedBox(width: 8),
+                InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () => showUserReputationSheet(
+                    context,
+                    userId: provider.userId,
+                    userName: provider.providerName,
+                    userImage: provider.providerImage,
+                    roleLabel: 'Provider',
+                  ),
+                  child: Container(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 8,
                       vertical: 4,
@@ -685,7 +721,9 @@ class _ResidentSearchProvidersState extends State<ResidentSearchProviders> {
                         ),
                         const SizedBox(width: 3),
                         Text(
-                          provider.rating,
+                          provider.rating.isNotEmpty && provider.rating != '—'
+                              ? provider.rating
+                              : 'Reviews',
                           style: TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.bold,
@@ -695,9 +733,22 @@ class _ResidentSearchProvidersState extends State<ResidentSearchProviders> {
                       ],
                     ),
                   ),
-                ],
+                ),
               ],
             ),
+            if (provider.feedback.trim().isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Text(
+                '"${provider.feedback.trim()}"',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontStyle: FontStyle.italic,
+                  color: Colors.grey.shade700,
+                ),
+              ),
+            ],
 
             const SizedBox(height: 10),
 

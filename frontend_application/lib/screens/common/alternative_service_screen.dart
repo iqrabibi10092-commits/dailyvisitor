@@ -2,16 +2,24 @@ import 'share_service_dialog.dart';
 import '../resident/resident_share_service_dialog.dart';
 import 'package:flutter/material.dart';
 import '../../services/api_service.dart';
+import '../../services/app_clock_service.dart';
 import '../../services/global.dart';
 import '../../widgets/profile_avatar.dart';
 import 'add_new_friend_screen.dart';
 import 'out_of_station_screen.dart';
+
+typedef AlternativeScreenApiGet = Future<dynamic> Function(
+  String endpoint, {
+  Map<String, String>? queryParameters,
+  Map<String, String>? headers,
+});
 
 class AlternativeServiceScreen extends StatefulWidget {
   final String role; // 'PROVIDER' or 'RESIDENT'
   final int? serviceRequestId;
   final String? serviceDate;
   final String? serviceName;
+  final AlternativeScreenApiGet? apiGet;
 
   const AlternativeServiceScreen({
     super.key,
@@ -19,6 +27,7 @@ class AlternativeServiceScreen extends StatefulWidget {
     this.serviceRequestId,
     this.serviceDate,
     this.serviceName,
+    this.apiGet,
   });
 
   @override
@@ -33,6 +42,10 @@ class _AlternativeServiceScreenState extends State<AlternativeServiceScreen>
   bool isLoadingFriends = true;
   String? friendsError;
 
+  List<Map<String, dynamic>> sharedServices = [];
+  bool isLoadingShared = true;
+  String? sharedError;
+
   bool isAssigning = false;
   int _activePauseCount = 0;
 
@@ -41,6 +54,7 @@ class _AlternativeServiceScreenState extends State<AlternativeServiceScreen>
     super.initState();
     _tabController = TabController(length: 2, vsync: this);
     loadAcceptedFriends();
+    loadSharedServices();
     _loadActivePauseCount();
   }
 
@@ -50,7 +64,8 @@ class _AlternativeServiceScreenState extends State<AlternativeServiceScreen>
     try {
       final isProv = widget.role.trim().toUpperCase() == 'PROVIDER';
       final endpoint = isProv ? '/api/pause/provider/pauses' : '/api/pause/resident/pauses';
-      final res = await ApiService.get(
+      final getter = widget.apiGet ?? ApiService.get;
+      final res = await getter(
         endpoint,
         headers: {'x-user-id': userId.toString()},
       );
@@ -79,7 +94,10 @@ class _AlternativeServiceScreenState extends State<AlternativeServiceScreen>
       ),
     );
     if (mounted) {
-      await _loadActivePauseCount();
+      await Future.wait([
+        _loadActivePauseCount(),
+        loadSharedServices(),
+      ]);
     }
   }
 
@@ -107,7 +125,8 @@ class _AlternativeServiceScreenState extends State<AlternativeServiceScreen>
     });
 
     try {
-      final res = await ApiService.get(
+      final getter = widget.apiGet ?? ApiService.get;
+      final res = await getter(
         '/api/friends/accepted',
         queryParameters: {
           'role': widget.role,
@@ -169,10 +188,288 @@ class _AlternativeServiceScreenState extends State<AlternativeServiceScreen>
           ),
         );
       }
+      await loadSharedServices();
+      if (!mounted) return;
       if (widget.serviceRequestId != null) {
         Navigator.pop(context, true);
       }
     }
+  }
+
+  Future<void> loadSharedServices() async {
+    final userId = currentUser?.userId;
+    if (userId == null) {
+      if (mounted) {
+        setState(() {
+          isLoadingShared = false;
+          sharedError = 'User not logged in';
+        });
+      }
+      return;
+    }
+
+    if (mounted) {
+      setState(() {
+        isLoadingShared = true;
+        sharedError = null;
+      });
+    }
+
+    try {
+      final getter = widget.apiGet ?? ApiService.get;
+      final res = await getter(
+        '/api/friends/shared-services',
+        headers: {'x-user-id': userId.toString()},
+        queryParameters: {
+          'user_id': userId.toString(),
+          'role': widget.role.trim().toUpperCase(),
+        },
+      );
+      if (!mounted) return;
+      if (res is Map && res['success'] == true) {
+        final rawList = (res['shared_services'] as List?) ?? [];
+        setState(() {
+          sharedServices = rawList
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList();
+          isLoadingShared = false;
+        });
+      } else {
+        setState(() {
+          isLoadingShared = false;
+          sharedError = (res is Map ? res['message']?.toString() : null) ??
+              'Failed to load shared services';
+        });
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        isLoadingShared = false;
+        sharedError = e.toString().replaceAll('Exception: ', '');
+      });
+    }
+  }
+
+  Future<void> _openShareNewService() async {
+    if (acceptedFriends.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Please add and accept a friend first to share a service.'),
+        ),
+      );
+      _tabController.animateTo(1);
+      return;
+    }
+    await _assignAlternative(acceptedFriends.first);
+  }
+
+  String _formatSharedDate(String? rawDate) {
+    if (rawDate == null || rawDate.trim().isEmpty) return '';
+    final clean = rawDate.trim().substring(0, rawDate.trim().length >= 10 ? 10 : rawDate.trim().length);
+    try {
+      final dt = DateTime.parse(clean);
+      const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+      const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+      return '${days[dt.weekday - 1]}, ${dt.day} ${months[dt.month - 1]} ${dt.year}';
+    } catch (_) {
+      return clean;
+    }
+  }
+
+  Widget _buildPreviouslySharedSection() {
+    final isResident = widget.role.toUpperCase().trim() == 'RESIDENT';
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Icon(Icons.history, size: 18, color: Colors.blue.shade800),
+            const SizedBox(width: 6),
+            const Expanded(
+              child: Text(
+                'Previously Shared Services',
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFF0F172A),
+                ),
+              ),
+            ),
+            if (sharedServices.isNotEmpty)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: BoxDecoration(
+                  color: Colors.blue.shade50,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  '${sharedServices.length}',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.blue.shade800,
+                  ),
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        if (isLoadingShared)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 16),
+            child: Center(child: CircularProgressIndicator()),
+          )
+        else if (sharedError != null)
+          Card(
+            color: Colors.red.shade50,
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(
+                children: [
+                  Icon(Icons.error_outline, color: Colors.red.shade700, size: 20),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      sharedError!,
+                      style: TextStyle(fontSize: 12.5, color: Colors.red.shade900),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: loadSharedServices,
+                    child: const Text('Retry'),
+                  ),
+                ],
+              ),
+            ),
+          )
+        else if (sharedServices.isEmpty)
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: Colors.grey.shade200),
+            ),
+            child: Text(
+              'No previously shared services yet.',
+              style: TextStyle(fontSize: 13, color: Colors.grey.shade600),
+            ),
+          )
+        else
+          ...sharedServices.map((rec) {
+            final serviceName = (rec['service_name'] ?? 'Service').toString();
+            final subserviceName = (rec['subservice_name'] ?? '').toString().trim();
+            final dateDisplay = _formatSharedDate(rec['service_date']?.toString());
+            final origProvName = (rec['original_provider_name'] ?? 'Provider').toString();
+            final resName = (rec['resident_name'] ?? 'Resident').toString();
+            final altName = (rec['alternative_provider_name'] ?? 'Alternative Provider').toString();
+            final status = (rec['status'] ?? 'Shared / Assigned').toString();
+
+            Color stColor = Colors.blue.shade700;
+            if (status == 'Delivered') {
+              stColor = Colors.green.shade700;
+            } else if (status == 'Delivery Pending') {
+              stColor = Colors.orange.shade800;
+            } else if (status == 'Cancelled' || status == 'Rejected') {
+              stColor = Colors.red.shade700;
+            }
+
+            return Card(
+              elevation: 1,
+              margin: const EdgeInsets.only(bottom: 10),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+                side: BorderSide(color: Colors.grey.shade200),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            subserviceName.isNotEmpty && subserviceName != serviceName
+                                ? '$serviceName – $subserviceName'
+                                : serviceName,
+                            style: const TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.bold,
+                              color: Color(0xFF0F172A),
+                            ),
+                          ),
+                        ),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: stColor.withValues(alpha: 0.1),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: stColor.withValues(alpha: 0.35)),
+                          ),
+                          child: Text(
+                            status,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.bold,
+                              color: stColor,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    if (dateDisplay.isNotEmpty)
+                      Text(
+                        'Date: $dateDisplay',
+                        style: TextStyle(fontSize: 12.5, color: Colors.grey.shade800),
+                      ),
+                    if (isResident)
+                      Text(
+                        'Original Provider: $origProvName',
+                        style: TextStyle(fontSize: 12.5, color: Colors.grey.shade800),
+                      )
+                    else
+                      Text(
+                        'Resident: $resName',
+                        style: TextStyle(fontSize: 12.5, color: Colors.grey.shade800),
+                      ),
+                    Text(
+                      'Shared With: $altName',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.blue.shade900,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }),
+        const SizedBox(height: 10),
+        ElevatedButton.icon(
+          key: const Key('share_new_service_btn'),
+          onPressed: isAssigning ? null : _openShareNewService,
+          icon: const Icon(Icons.share, size: 18),
+          label: const Text(
+            'Share New Service',
+            style: TextStyle(fontWeight: FontWeight.bold),
+          ),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: Colors.blue,
+            foregroundColor: Colors.white,
+            padding: const EdgeInsets.symmetric(vertical: 12),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(10),
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+      ],
+    );
   }
 
   Future<void> _legacyDirectAssign(Map<String, dynamic> friend) async {
@@ -211,7 +508,7 @@ class _AlternativeServiceScreenState extends State<AlternativeServiceScreen>
         body: {
           'request_id': widget.serviceRequestId,
           'service_date': widget.serviceDate ??
-              '${DateTime.now().year}-${DateTime.now().month.toString().padLeft(2, '0')}-${DateTime.now().day.toString().padLeft(2, '0')}',
+              '${AppClockService.instance.now.year}-${AppClockService.instance.now.month.toString().padLeft(2, '0')}-${AppClockService.instance.now.day.toString().padLeft(2, '0')}',
           'alternative_user_id': friend['user_id'],
           'notes': 'Assigned via DailyVisitor Alternative Service workflow',
         },
@@ -462,12 +759,33 @@ class _AlternativeServiceScreenState extends State<AlternativeServiceScreen>
     }
 
     return RefreshIndicator(
-      onRefresh: loadAcceptedFriends,
+      onRefresh: () async {
+        await Future.wait([
+          loadAcceptedFriends(),
+          loadSharedServices(),
+        ]);
+      },
       child: ListView.builder(
         padding: const EdgeInsets.fromLTRB(16, 16, 16, 80),
-        itemCount: acceptedFriends.length,
+        itemCount: acceptedFriends.length + 2,
         itemBuilder: (context, index) {
-          final friend = acceptedFriends[index];
+          if (index == 0) {
+            return _buildPreviouslySharedSection();
+          }
+          if (index == 1) {
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: Text(
+                'Accepted Friends (${acceptedFriends.length})',
+                style: const TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFF0F172A),
+                ),
+              ),
+            );
+          }
+          final friend = acceptedFriends[index - 2];
           final name = friend['user_name'] ?? 'Friend';
           final role = (friend['role'] ?? 'USER').toString().toUpperCase();
           final distance = friend['distance_km'];

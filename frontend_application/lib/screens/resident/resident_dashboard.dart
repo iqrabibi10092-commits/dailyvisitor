@@ -1,11 +1,13 @@
 import 'package:flutter/material.dart';
 
 import '../../services/api_service.dart';
+import '../../services/app_clock_service.dart';
 import '../../services/global.dart';
 import '../../services/provider_tracking_service.dart';
 import '../../services/service_schedule_helper.dart';
 import '../common/alternative_service_screen.dart';
 import '../common/profile_screen.dart';
+import '../../widgets/app_clock_chip.dart';
 import '../../widgets/delivery_confirmation_card.dart';
 import '../../widgets/profile_avatar.dart';
 import 'resident_calendar_payment.dart';
@@ -53,10 +55,25 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
   @override
   void initState() {
     super.initState();
+    AppClockService.instance.clockVersionNotifier.addListener(_onAppClockChanged);
     loadLocationStatus();
     loadResidentServices();
     loadUnreadNotificationCount();
     loadPendingConfirmations();
+  }
+
+  @override
+  void dispose() {
+    AppClockService.instance.clockVersionNotifier.removeListener(_onAppClockChanged);
+    super.dispose();
+  }
+
+  void _onAppClockChanged() {
+    if (!mounted) return;
+    loadResidentServices();
+    loadUnreadNotificationCount();
+    loadPendingConfirmations();
+    setState(() {});
   }
 
   Future<void> loadPendingConfirmations() async {
@@ -459,6 +476,10 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              AppClockChip(
+                onLightBackground: true,
+                onClockUpdated: _onAppClockChanged,
+              ),
               // WELCOME & PROFILE AVATAR HEADER
               ValueListenableBuilder<int>(
                 valueListenable: profileUpdateNotifier,
@@ -969,7 +990,7 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
 
   Widget _buildResidentWeeklyOverview() {
     final activeSubscriptions = allServices
-        .where((s) => ServiceScheduleHelper.isSubscriptionActive(s['status']?.toString()))
+        .where((s) => ServiceScheduleHelper.isServiceEntryActive(s))
         .toList();
 
     if (activeSubscriptions.isEmpty) {
@@ -1690,11 +1711,21 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
     Color statusBorderColor = const Color(0xFF86EFAC);
 
     final statusLower = statusText.toLowerCase();
-    if (statusLower == 'in progress') {
+    if (statusLower == 'in progress' ||
+        statusLower.contains('awaiting acceptance')) {
       statusBgColor = const Color(0xFFFFEDD5);
       statusTextColor = const Color(0xFFC2410C);
       statusBorderColor = const Color(0xFFFDBA74);
-    } else if (statusLower == 'arrived') {
+    } else if (statusLower.contains('accepted by alternate')) {
+      statusBgColor = const Color(0xFFDBEAFE);
+      statusTextColor = const Color(0xFF1D4ED8);
+      statusBorderColor = const Color(0xFF93C5FD);
+    } else if (statusLower == 'arrived' ||
+        statusLower.contains('received by alternate')) {
+      statusBgColor = const Color(0xFFEDE9FE);
+      statusTextColor = const Color(0xFF6D28D9);
+      statusBorderColor = const Color(0xFFC4B5FD);
+    } else if (statusLower == 'completed') {
       statusBgColor = const Color(0xFFEDE9FE);
       statusTextColor = const Color(0xFF6D28D9);
       statusBorderColor = const Color(0xFFC4B5FD);

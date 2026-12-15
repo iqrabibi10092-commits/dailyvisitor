@@ -10,6 +10,8 @@ class ResidentProviderModel {
   String availableTime;
   String feedback;
   String? providerImage;
+  double averageRating;
+  int totalRatings;
   List<Map<String, dynamic>> schedule;
 
   ResidentProviderModel({
@@ -24,6 +26,8 @@ class ResidentProviderModel {
     required this.availableTime,
     required this.feedback,
     this.providerImage,
+    this.averageRating = 0.0,
+    this.totalRatings = 0,
     required this.schedule,
   });
 }

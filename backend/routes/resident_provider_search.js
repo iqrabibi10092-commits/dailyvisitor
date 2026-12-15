@@ -3,8 +3,11 @@ const { sql, poolPromise } = require("../db");
 const {
     normalizeShiftKey,
     canonicalShiftTitle,
-    defaultTimesForShift
+    defaultTimesForShift,
+    computeOneHourWindow,
+    isWindowContainedInShift
 } = require("../utils/shift_validation");
+const { ensureRatingsSchema } = require("../utils/ratings_service");
 
 const CANONICAL_WEEKDAYS = {
     monday: "Monday",
@@ -78,7 +81,28 @@ function calculateDistanceKm(lat1, lon1, lat2, lon2) {
 const searchResidentProvidersHandler = async (req, res) => {
     try {
         // Step 1: Extract request fields sent by resident_search_providers.dart
-        const { resident_id, subservice_id, sub_service_id, service_name, schedule } = req.body;
+        const {
+            resident_id,
+            subservice_id,
+            sub_service_id,
+            service_name,
+            schedule,
+            availability_start_time,
+            start_time,
+            from_time,
+        } = req.body;
+
+        const rawAvailStart = availability_start_time ?? start_time ?? from_time;
+        let requestedWindow = null;
+        if (rawAvailStart !== undefined && rawAvailStart !== null && rawAvailStart.toString().trim() !== "") {
+            requestedWindow = computeOneHourWindow(rawAvailStart);
+            if (!requestedWindow) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid availability_start_time format. Use HH:mm or h:mm AM/PM."
+                });
+            }
+        }
 
         // Step 2: Validate subservice_id
         const subserviceIdNum = parseInt(subservice_id || sub_service_id, 10);
@@ -306,7 +330,39 @@ const searchResidentProvidersHandler = async (req, res) => {
             return true;
         });
 
-        // Step 9: Apply requested weekday and shift availability filtering if requested
+        // Fetch ProviderShift map by provider user_id so even Open Availability providers
+        // are validated against their actual configured shift timings when a 1-hour window is requested.
+        const providerShiftsByUserId = new Map();
+        if (requestedWindow && providerList.length > 0) {
+            const pUids = [...new Set(providerList.map((p) => Number(p.user_id)).filter((id) => !Number.isNaN(id)))];
+            if (pUids.length > 0) {
+                const psReq = pool.request();
+                const psPh = pUids.map((uid, idx) => {
+                    psReq.input(`psuid_${idx}`, sql.Int, uid);
+                    return `@psuid_${idx}`;
+                });
+                const psRes = await psReq.query(`
+                    SELECT
+                        provider_id,
+                        title,
+                        CONVERT(varchar(5), from_time, 108) AS from_time,
+                        CONVERT(varchar(5), to_time, 108) AS to_time
+                    FROM ProviderShift
+                    WHERE provider_id IN (${psPh.join(",")})
+                `);
+                for (const row of psRes.recordset) {
+                    const uid = Number(row.provider_id);
+                    if (!providerShiftsByUserId.has(uid)) providerShiftsByUserId.set(uid, []);
+                    providerShiftsByUserId.get(uid).push({
+                        shift_key: normalizeShiftKey(row.title),
+                        from_time: row.from_time,
+                        to_time: row.to_time,
+                    });
+                }
+            }
+        }
+
+        // Step 9: Apply requested weekday, shift, and full 1-hour availability window filtering
         if (Array.isArray(schedule) && schedule.length > 0) {
             const requestedSchedule = schedule
                 .filter((item) => item && item.day_title && item.day_title.toString().trim().length > 0)
@@ -325,11 +381,33 @@ const searchResidentProvidersHandler = async (req, res) => {
                 });
 
             if (requestedSchedule.length > 0) {
-                // Only genuinely unconfigured offerings (has_configured_schedule === false) use Open Availability.
-                // Providers with ServiceProviderDetail rows must strictly match every requested weekday & shift.
                 providerList = providerList.filter((provider) => {
                     if (!provider.has_configured_schedule && provider.schedule.length === 0) {
-                        return true; // Genuine Flexible / Open availability (still passed is_active, role, price, radius)
+                        if (!requestedWindow) return true;
+                        const userShifts = providerShiftsByUserId.get(Number(provider.user_id)) || [];
+                        return requestedSchedule.every((reqDay) => {
+                            const keysToCheck = reqDay.shiftKeys.length > 0 ? reqDay.shiftKeys : ["morning"];
+                            return keysToCheck.some((reqKey) => {
+                                const matching = userShifts.filter((us) => us.shift_key === reqKey);
+                                if (matching.length > 0) {
+                                    return matching.some((m) =>
+                                        isWindowContainedInShift(
+                                            requestedWindow.start_minutes,
+                                            requestedWindow.end_minutes,
+                                            m.from_time,
+                                            m.to_time
+                                        )
+                                    );
+                                }
+                                const def = defaultTimesForShift(reqKey);
+                                return isWindowContainedInShift(
+                                    requestedWindow.start_minutes,
+                                    requestedWindow.end_minutes,
+                                    def.from_time,
+                                    def.to_time
+                                );
+                            });
+                        });
                     }
                     if (provider.schedule.length === 0) {
                         return false; // Had ServiceProviderDetail rows but none matched valid shifts
@@ -342,17 +420,107 @@ const searchResidentProvidersHandler = async (req, res) => {
                             return false;
                         }
                         if (reqDay.shiftKeys.length === 0) {
-                            return true;
+                            if (!requestedWindow) return true;
+                            return offeredForDay.some((s) =>
+                                isWindowContainedInShift(
+                                    requestedWindow.start_minutes,
+                                    requestedWindow.end_minutes,
+                                    s.from_time,
+                                    s.to_time
+                                )
+                            );
                         }
-                        const offeredShiftKeys = offeredForDay.map((s) => normalizeShiftKey(s.shift_title));
-                        return reqDay.shiftKeys.some((reqKey) => offeredShiftKeys.includes(reqKey));
+                        return reqDay.shiftKeys.some((reqKey) => {
+                            const matchingShifts = offeredForDay.filter(
+                                (s) => normalizeShiftKey(s.shift_title) === reqKey
+                            );
+                            if (matchingShifts.length === 0) return false;
+                            if (!requestedWindow) return true;
+                            return matchingShifts.some((s) =>
+                                isWindowContainedInShift(
+                                    requestedWindow.start_minutes,
+                                    requestedWindow.end_minutes,
+                                    s.from_time,
+                                    s.to_time
+                                )
+                            );
+                        });
                     });
                 });
             }
+        } else if (requestedWindow) {
+            providerList = providerList.filter((provider) => {
+                if (provider.schedule.length > 0) {
+                    return provider.schedule.some((s) =>
+                        isWindowContainedInShift(
+                            requestedWindow.start_minutes,
+                            requestedWindow.end_minutes,
+                            s.from_time,
+                            s.to_time
+                        )
+                    );
+                }
+                const userShifts = providerShiftsByUserId.get(Number(provider.user_id)) || [];
+                if (userShifts.length > 0) {
+                    return userShifts.some((us) =>
+                        isWindowContainedInShift(
+                            requestedWindow.start_minutes,
+                            requestedWindow.end_minutes,
+                            us.from_time,
+                            us.to_time
+                        )
+                    );
+                }
+                return false;
+            });
         }
 
         // Remove internal helper fields before serializing response
         providerList = providerList.map(({ _within_radius, ...cleanProvider }) => cleanProvider);
+
+        // Attach real average star rating and review count from DeliveryRatings
+        if (providerList.length > 0) {
+            await ensureRatingsSchema(pool);
+            const userIds = [...new Set(providerList.map((p) => Number(p.user_id)).filter((id) => !Number.isNaN(id)))];
+            const ratingMap = new Map();
+            if (userIds.length > 0) {
+                const reqRatings = pool.request();
+                const placeholders = userIds.map((uid, idx) => {
+                    reqRatings.input(`ruid_${idx}`, sql.Int, uid);
+                    return `@ruid_${idx}`;
+                });
+                const ratingsRes = await reqRatings.query(`
+                    SELECT
+                        ratee_user_id,
+                        COUNT(*) AS total_ratings,
+                        ROUND(AVG(CAST(stars AS DECIMAL(4,2))), 1) AS average_rating,
+                        MAX(CASE WHEN comment IS NOT NULL AND LEN(LTRIM(RTRIM(comment))) > 0 THEN comment ELSE NULL END) AS sample_comment
+                    FROM DeliveryRatings
+                    WHERE ratee_user_id IN (${placeholders.join(",")})
+                    GROUP BY ratee_user_id
+                `);
+                for (const r of ratingsRes.recordset) {
+                    ratingMap.set(Number(r.ratee_user_id), {
+                        average_rating: r.average_rating != null ? Number(r.average_rating) : 0.0,
+                        total_ratings: Number(r.total_ratings || 0),
+                        latest_review_comment: r.sample_comment || "",
+                    });
+                }
+            }
+            providerList = providerList.map((p) => {
+                const stats = ratingMap.get(Number(p.user_id)) || {
+                    average_rating: 0.0,
+                    total_ratings: 0,
+                    latest_review_comment: "",
+                };
+                return {
+                    ...p,
+                    average_rating: stats.average_rating,
+                    total_ratings: stats.total_ratings,
+                    latest_review_comment: stats.latest_review_comment,
+                };
+            });
+        }
 
         // Step 10: Sort by distance (nearest first)
         providerList.sort((a, b) => a.distance_km - b.distance_km);

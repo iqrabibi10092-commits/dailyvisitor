@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'app_clock_service.dart';
 
 class ServiceScheduleHelper {
   static const List<String> dayNames = [
@@ -14,8 +15,8 @@ class ServiceScheduleHelper {
 
   /// Normalized current local time (Pakistan standard time Asia/Karachi UTC+5)
   static DateTime getNow([DateTime? customNow]) {
-    final now = customNow ?? DateTime.now();
-    // Both DateTime.now() in Pakistan timezone has utcOffset +5:00
+    final now = customNow ?? AppClockService.instance.now;
+    // Both DateTime.now() / AppClockService.now use Asia/Karachi wall-clock time
     return now;
   }
 
@@ -33,6 +34,15 @@ class ServiceScheduleHelper {
     if (s == 'pending') return 'Pending';
     if (s == 'cancelled' || s == 'canceled') return 'Cancelled';
     if (s == 'unable') return 'Unable';
+    if (s == 'shared – awaiting acceptance' || s == 'shared - awaiting acceptance') {
+      return 'Shared – Awaiting Acceptance';
+    }
+    if (s == 'accepted by alternate provider') {
+      return 'Accepted by Alternate Provider';
+    }
+    if (s == 'received by alternate provider' || s == 'received') {
+      return 'Received by Alternate Provider';
+    }
     return s.isNotEmpty ? s[0].toUpperCase() + s.substring(1) : 'Pending';
   }
 
@@ -40,6 +50,55 @@ class ServiceScheduleHelper {
   static bool isSubscriptionActive(dynamic rawStatus) {
     final status = normalizeStatus(rawStatus);
     return status == 'Active';
+  }
+
+  static bool _isOneTimeService(Map<String, dynamic> service) {
+    if (service['is_one_time'] == true) return true;
+    final kind = (service['request_kind'] ?? '').toString().trim().toLowerCase();
+    if (kind == 'extra') return false;
+    final st = (service['service_type'] ?? '').toString().trim().toLowerCase();
+    final rt = (service['repeat_type'] ?? '').toString().trim().toLowerCase();
+    return st == 'one-time' ||
+        st == 'one time' ||
+        st == 'onetime' ||
+        rt == 'one-time' ||
+        rt == 'one time' ||
+        rt == 'onetime';
+  }
+
+  static String? _resolveOneTimeDateStr(Map<String, dynamic> service) {
+    final candidates = [
+      service['one_time_date'],
+      service['expiry_date'],
+      service['end_date'],
+      service['start_date'],
+    ];
+    for (final c in candidates) {
+      if (c != null) {
+        final s = c.toString().trim();
+        if (s.length >= 10) return s.substring(0, 10);
+      }
+    }
+    return null;
+  }
+
+  /// Checks both subscription status and provider/lifecycle flags
+  static bool isServiceEntryActive(Map<String, dynamic> service) {
+    if (service['is_ended'] == true) return false;
+    if (service['is_expired'] == true) return false;
+    if (service['provider_is_active'] == false) return false;
+    if (!isSubscriptionActive(service['status'])) return false;
+    if (_isOneTimeService(service)) {
+      final oneTimeDateStr = _resolveOneTimeDateStr(service);
+      if (oneTimeDateStr != null) {
+        final now = getNow();
+        final todayStr = '${now.year.toString().padLeft(4, '0')}-'
+            '${now.month.toString().padLeft(2, '0')}-'
+            '${now.day.toString().padLeft(2, '0')}';
+        if (oneTimeDateStr.compareTo(todayStr) < 0) return false;
+      }
+    }
+    return true;
   }
 
   /// Decodes schedule list from dynamic (List or String JSON)
@@ -337,6 +396,16 @@ class ServiceScheduleHelper {
       } catch (_) {}
     }
 
+    if (_isOneTimeService(service)) {
+      final oneTimeDateStr = _resolveOneTimeDateStr(service);
+      if (oneTimeDateStr != null) {
+        final targetDateStr = '${targetDate.year.toString().padLeft(4, '0')}-'
+            '${targetDate.month.toString().padLeft(2, '0')}-'
+            '${targetDate.day.toString().padLeft(2, '0')}';
+        return targetDateStr == oneTimeDateStr;
+      }
+    }
+
     final repeatType = (service['repeat_type'] ?? 'Weekly').toString().toLowerCase();
     final schedule = decodeSchedule(service['schedule']);
     final targetWeekday = targetDate.weekday; // 1 = Mon, 7 = Sun
@@ -401,8 +470,24 @@ class ServiceScheduleHelper {
     final List<Map<String, dynamic>> occurrences = [];
 
     for (final service in services) {
+      if (!isServiceEntryActive(service)) {
+        continue;
+      }
+
+      final isSharedService = service['is_shared_service'] == true ||
+          service['request_kind']?.toString().toLowerCase() == 'shared';
+      final altDeliveryMap = (service['alternate_delivery_statuses'] is Map)
+          ? (service['alternate_delivery_statuses'] as Map)[todayStr]
+          : null;
+      final String? altDeliveryLabel = (altDeliveryMap is Map)
+          ? altDeliveryMap['label']?.toString().trim()
+          : null;
+      final String? altAssignedName = (altDeliveryMap is Map)
+          ? altDeliveryMap['alternate_user_name']?.toString().trim()
+          : null;
+
       // 1. Regular active service
-      if (isSubscriptionActive(service['status']) && isScheduledOnDate(service, today)) {
+      if (isScheduledOnDate(service, today)) {
         final schedule = decodeSchedule(service['schedule']);
         final dayMatches = schedule.where((d) =>
             (d['day_title'] ?? '').toString().toLowerCase() == targetDayName).toList();
@@ -435,6 +520,14 @@ class ServiceScheduleHelper {
             if (altName != null && altName.toString().trim().isNotEmpty) {
               providerName = altName.toString().trim();
             }
+          }
+        }
+        if (!isSharedService &&
+            altDeliveryLabel != null &&
+            altDeliveryLabel.isNotEmpty) {
+          deliveryStatus = altDeliveryLabel;
+          if (altAssignedName != null && altAssignedName.isNotEmpty) {
+            providerName = altAssignedName;
           }
         }
         final serviceAddress = (service['address'] ?? service['area'] ?? '').toString();
@@ -534,7 +627,10 @@ class ServiceScheduleHelper {
               String dStr = '';
               if (d is Map) {
                 dStr = d['date']?.toString() ?? '';
-                if (dStr == todayStr && !cancelledDates.contains(dStr)) {
+                final dSt = (d['status'] ?? 'Accepted').toString().trim().toLowerCase();
+                if (dStr == todayStr &&
+                    !cancelledDates.contains(dStr) &&
+                    dSt == 'accepted') {
                   hasToday = true;
                   extraQuantity = d['quantity']?.toString() ?? '';
                   break;

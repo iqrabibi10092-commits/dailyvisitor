@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../../services/api_service.dart';
+import '../../services/app_clock_service.dart';
 import '../../services/global.dart';
 import '../../widgets/profile_avatar.dart';
 
@@ -42,7 +43,7 @@ class _OutOfStationScreenState extends State<OutOfStationScreen> {
   bool _isSubmitting = false;
   bool _didChange = false;
   String? _loadError;
-  DateTime _appToday = DateTime.now();
+  DateTime _appToday = AppClockService.instance.now;
 
   // Mode: 'pause' or 'resume' inside Temporary Pause flow
   late int _selectedModeIndex; // 0 = Pause Form, 1 = Paused Services / Early Resume
@@ -70,7 +71,7 @@ class _OutOfStationScreenState extends State<OutOfStationScreen> {
   void initState() {
     super.initState();
     _selectedModeIndex = widget.openResumeSection ? 1 : 0;
-    final now = DateTime.now();
+    final now = AppClockService.instance.now;
     _appToday = DateTime(now.year, now.month, now.day);
     _fromDate = _appToday;
     _toDate = _appToday;

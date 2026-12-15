@@ -6,6 +6,7 @@ import '../../services/api_service.dart';
 import '../../services/global.dart';
 import '../../widgets/profile_avatar.dart';
 import '../../widgets/termination_notification_card.dart';
+import '../../widgets/user_reputation_sheet.dart';
 
 typedef ProviderNotificationsApiGet = Future<dynamic> Function(
   String endpoint, {
@@ -34,6 +35,7 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
   bool isLoading = true;
   String? errorMessage;
   int? processingRequestId;
+  String? processingExtraDateKey;
 
   @override
   void initState() {
@@ -242,6 +244,44 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
     }
   }
 
+  Future<void> respondToExtraDate(
+    Map<String, dynamic> notification,
+    String dateStr,
+    String action, // 'accept' or 'reject'
+  ) async {
+    final provider = currentUser;
+    final requestId = int.tryParse(notification['request_id']?.toString() ?? '');
+    if (provider == null || requestId == null || dateStr.isEmpty) return;
+
+    final opKey = '${requestId}_$dateStr';
+    setState(() => processingExtraDateKey = opKey);
+    try {
+      final poster = widget.apiPost ?? ApiService.post;
+      final result = await poster(
+        '/api/resident/requests/$requestId/$action',
+        body: {
+          'provider_user_id': provider.userId,
+          'date': dateStr,
+        },
+      );
+      if (!mounted) return;
+      _showMessage(
+        result['message']?.toString() ??
+            (action == 'accept'
+                ? 'Extra date accepted.'
+                : 'Extra date rejected.'),
+      );
+      await loadNotifications();
+    } catch (error) {
+      if (!mounted) return;
+      _showMessage('Could not update extra date: $error');
+    } finally {
+      if (mounted) {
+        setState(() => processingExtraDateKey = null);
+      }
+    }
+  }
+
   Future<void> rejectRequest(Map<String, dynamic> notification) async {
     final requestId = int.tryParse(notification['request_id']?.toString() ?? '');
     final userId = currentUser?.userId;
@@ -297,6 +337,74 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  List<Map<String, dynamic>> _decodeExtraDateEntries(
+    dynamic value,
+    String fallbackStatus,
+  ) {
+    dynamic decoded = value;
+    if (value is String) {
+      try {
+        decoded = jsonDecode(value);
+      } on FormatException {
+        return [];
+      }
+    }
+    if (decoded is! List) return [];
+    final out = <Map<String, dynamic>>[];
+    for (final item in decoded) {
+      if (item is Map) {
+        final d = (item['date'] ?? item['service_date'] ?? '').toString().trim();
+        if (d.isEmpty) continue;
+        final rawSt = (item['status'] ?? fallbackStatus).toString().trim();
+        final normSt = rawSt.toLowerCase() == 'accepted'
+            ? 'Accepted'
+            : (rawSt.toLowerCase() == 'rejected' || rawSt.toLowerCase() == 'declined'
+                ? 'Rejected'
+                : 'Pending');
+        out.add({
+          'date': d.length >= 10 ? d.substring(0, 10) : d,
+          'day_name': (item['day_name'] ?? '').toString().trim(),
+          'quantity': item['quantity'],
+          'status': normSt,
+        });
+      } else {
+        final d = item.toString().trim();
+        if (d.isEmpty) continue;
+        out.add({
+          'date': d.length >= 10 ? d.substring(0, 10) : d,
+          'day_name': '',
+          'quantity': null,
+          'status': fallbackStatus,
+        });
+      }
+    }
+    return out;
+  }
+
+  String _formatReadableExtraDate(String ymd, String? dayName) {
+    final parts = ymd.split('-');
+    if (parts.length < 3) return ymd;
+    final y = int.tryParse(parts[0]);
+    final m = int.tryParse(parts[1]);
+    final d = int.tryParse(parts[2]);
+    if (y == null || m == null || d == null || m < 1 || m > 12) return ymd;
+    const months = [
+      'January', 'February', 'March', 'April', 'May', 'June',
+      'July', 'August', 'September', 'October', 'November', 'December',
+    ];
+    const days = [
+      'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday',
+    ];
+    String resolvedDay = (dayName ?? '').trim();
+    if (resolvedDay.isEmpty) {
+      try {
+        resolvedDay = days[DateTime.utc(y, m, d).weekday - 1];
+      } catch (_) {}
+    }
+    final dateLabel = '$d ${months[m - 1]} $y';
+    return resolvedDay.isNotEmpty ? '$resolvedDay – $dateLabel' : dateLabel;
   }
 
   List<String> _decodeDateList(dynamic value) {
@@ -663,6 +771,14 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
                   final selectedDates = _decodeDateList(
                     notification['selected_dates'],
                   );
+                  final extraDateEntries = isExtraRequest
+                      ? _decodeExtraDateEntries(
+                          notification['selected_dates'],
+                          notification['request_status']?.toString() ?? 'Pending',
+                        )
+                      : <Map<String, dynamic>>[];
+                  final extraGroupStatus =
+                      notification['extra_group_status']?.toString().trim() ?? '';
 
                   final iconType = type.isNotEmpty
                       ? type
@@ -780,6 +896,77 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
                                       ],
                                     ),
                                     const SizedBox(height: 10),
+                                    if ((type == 'request' || rawType == 'RequestPending') &&
+                                        notification['sender_user_id'] != null) ...[
+                                      Builder(builder: (context) {
+                                        final senderUid = int.tryParse(
+                                          notification['sender_user_id'].toString(),
+                                        );
+                                        final avgR = double.tryParse(
+                                              notification['sender_average_rating']
+                                                      ?.toString() ??
+                                                  '0',
+                                            ) ??
+                                            0.0;
+                                        final totalR = int.tryParse(
+                                              notification['sender_total_ratings']
+                                                      ?.toString() ??
+                                                  '0',
+                                            ) ??
+                                            0;
+                                        if (senderUid == null) {
+                                          return const SizedBox.shrink();
+                                        }
+                                        return Padding(
+                                          padding: const EdgeInsets.only(bottom: 8),
+                                          child: Row(
+                                            children: [
+                                              Icon(
+                                                Icons.star_rounded,
+                                                size: 16,
+                                                color: Colors.amber.shade700,
+                                              ),
+                                              const SizedBox(width: 4),
+                                              Text(
+                                                totalR > 0
+                                                    ? 'Resident Rating: ${avgR.toStringAsFixed(1)} ($totalR)'
+                                                    : 'Resident Rating: New',
+                                                style: TextStyle(
+                                                  fontSize: 12,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: Colors.grey.shade800,
+                                                ),
+                                              ),
+                                              const Spacer(),
+                                              TextButton(
+                                                onPressed: () =>
+                                                    showUserReputationSheet(
+                                                  context,
+                                                  userId: senderUid,
+                                                  userName: senderName,
+                                                  userImage: senderAvatarUrl,
+                                                  roleLabel: 'Resident',
+                                                  apiGet: widget.apiGet,
+                                                ),
+                                                style: TextButton.styleFrom(
+                                                  padding: const EdgeInsets.symmetric(
+                                                    horizontal: 8,
+                                                    vertical: 2,
+                                                  ),
+                                                  minimumSize: Size.zero,
+                                                  tapTargetSize:
+                                                      MaterialTapTargetSize.shrinkWrap,
+                                                ),
+                                                child: const Text(
+                                                  'View Reputation',
+                                                  style: TextStyle(fontSize: 12),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        );
+                                      }),
+                                    ],
                                     if (isTermination) ...[
                                       TerminationNotificationBody(
                                         notification: notification,
@@ -907,7 +1094,146 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
                                         ),
                                       ],
                                     ],
-                                    if (selectedDates.isNotEmpty) ...[
+                                    if (isExtraRequest && extraDateEntries.isNotEmpty) ...[
+                                      const SizedBox(height: 8),
+                                      Row(
+                                        children: [
+                                          Expanded(
+                                            child: Text(
+                                              'Requested Extra Dates (${extraDateEntries.length})',
+                                              style: const TextStyle(
+                                                fontSize: 12.5,
+                                                fontWeight: FontWeight.bold,
+                                                color: Color(0xFF0F172A),
+                                              ),
+                                            ),
+                                          ),
+                                          if (extraGroupStatus.isNotEmpty)
+                                            Container(
+                                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                              decoration: BoxDecoration(
+                                                color: extraGroupStatus == 'Fully Processed'
+                                                    ? Colors.green.shade50
+                                                    : (extraGroupStatus == 'Partially Processed'
+                                                        ? Colors.blue.shade50
+                                                        : Colors.orange.shade50),
+                                                borderRadius: BorderRadius.circular(8),
+                                                border: Border.all(
+                                                  color: extraGroupStatus == 'Fully Processed'
+                                                      ? Colors.green.shade200
+                                                      : (extraGroupStatus == 'Partially Processed'
+                                                          ? Colors.blue.shade200
+                                                          : Colors.orange.shade200),
+                                                ),
+                                              ),
+                                              child: Text(
+                                                extraGroupStatus,
+                                                style: TextStyle(
+                                                  fontSize: 11,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: extraGroupStatus == 'Fully Processed'
+                                                      ? Colors.green.shade800
+                                                      : (extraGroupStatus == 'Partially Processed'
+                                                          ? Colors.blue.shade800
+                                                          : Colors.orange.shade800),
+                                                ),
+                                              ),
+                                            ),
+                                        ],
+                                      ),
+                                      const SizedBox(height: 6),
+                                      ...extraDateEntries.map((entry) {
+                                        final dStr = entry['date']?.toString() ?? '';
+                                        final dStatus = entry['status']?.toString() ?? 'Pending';
+                                        final dQty = entry['quantity'];
+                                        final opKey = '${notification['request_id']}_$dStr';
+                                        final isRowBusy = processingExtraDateKey == opKey;
+                                        final canActOnDate = (type == 'request' || rawType == 'RequestPending') &&
+                                            dStatus == 'Pending' &&
+                                            notification['request_id'] != null;
+                                        final stColor = dStatus == 'Accepted'
+                                            ? Colors.green.shade700
+                                            : (dStatus == 'Rejected'
+                                                ? Colors.red.shade700
+                                                : Colors.orange.shade800);
+                                        return Container(
+                                          margin: const EdgeInsets.only(bottom: 6),
+                                          padding: const EdgeInsets.all(8),
+                                          decoration: BoxDecoration(
+                                            color: const Color(0xFFF8FAFC),
+                                            borderRadius: BorderRadius.circular(8),
+                                            border: Border.all(color: const Color(0xFFE2E8F0)),
+                                          ),
+                                          child: Column(
+                                            crossAxisAlignment: CrossAxisAlignment.start,
+                                            children: [
+                                              Row(
+                                                children: [
+                                                  Expanded(
+                                                    child: Text(
+                                                      '${_formatReadableExtraDate(dStr, entry['day_name']?.toString())}${dQty != null ? ' • Qty: $dQty' : ''}',
+                                                      style: const TextStyle(
+                                                        fontSize: 12.5,
+                                                        fontWeight: FontWeight.w600,
+                                                        color: Color(0xFF1E293B),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  Container(
+                                                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                                    decoration: BoxDecoration(
+                                                      color: stColor.withValues(alpha: 0.1),
+                                                      borderRadius: BorderRadius.circular(6),
+                                                    ),
+                                                    child: Text(
+                                                      dStatus,
+                                                      style: TextStyle(
+                                                        fontSize: 11,
+                                                        fontWeight: FontWeight.bold,
+                                                        color: stColor,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                              if (canActOnDate) ...[
+                                                const SizedBox(height: 6),
+                                                Row(
+                                                  children: [
+                                                    Expanded(
+                                                      child: OutlinedButton(
+                                                        onPressed: processingExtraDateKey == null
+                                                            ? () => respondToExtraDate(notification, dStr, 'reject')
+                                                            : null,
+                                                        style: OutlinedButton.styleFrom(
+                                                          foregroundColor: Colors.red,
+                                                          minimumSize: const Size.fromHeight(32),
+                                                          padding: EdgeInsets.zero,
+                                                        ),
+                                                        child: Text(isRowBusy ? '...' : 'Reject'),
+                                                      ),
+                                                    ),
+                                                    const SizedBox(width: 8),
+                                                    Expanded(
+                                                      child: ElevatedButton(
+                                                        onPressed: processingExtraDateKey == null
+                                                            ? () => respondToExtraDate(notification, dStr, 'accept')
+                                                            : null,
+                                                        style: ElevatedButton.styleFrom(
+                                                          minimumSize: const Size.fromHeight(32),
+                                                          padding: EdgeInsets.zero,
+                                                        ),
+                                                        child: Text(isRowBusy ? '...' : 'Accept'),
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ],
+                                            ],
+                                          ),
+                                        );
+                                      }),
+                                    ] else if (selectedDates.isNotEmpty) ...[
                                       const SizedBox(height: 8),
                                       Text(
                                         'Requested dates: ${selectedDates.join(', ')}',
@@ -1028,7 +1354,7 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
                                         ],
                                       ),
                                     ],
-                                    if (isPendingRequest) ...[
+                                    if (isPendingRequest && !(isExtraRequest && extraDateEntries.isNotEmpty)) ...[
                                       const SizedBox(height: 10),
                                       Row(
                                         children: [

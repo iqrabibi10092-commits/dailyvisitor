@@ -1,10 +1,15 @@
 const express = require("express");
 const { sql, poolPromise } = require("../db");
+const { getCachedClockSnapshot } = require("../utils/app_clock_service");
+const { isOneTimeSubscription, formatYmdSafe } = require("../utils/one_time_subscription_helper");
+const { normalizeExtraDates, buildExtraGroupedNotificationMessage } = require("../utils/extra_dates_helper");
 const {
     normalizeShiftKey,
     canonicalShiftTitle,
     defaultTimesForShift,
-    fetchProviderOfferedShiftsMap
+    fetchProviderOfferedShiftsMap,
+    computeOneHourWindow,
+    isWindowContainedInShift
 } = require("../utils/shift_validation");
 
 const router = express.Router();
@@ -177,8 +182,20 @@ const createResidentServiceRequestHandler = async (req, res) => {
             parent_request_id,
             selected_dates,
             extra_details,
-            start_date
+            start_date,
+            availability_start_time
         } = req.body;
+
+        let requestedWindow = null;
+        if (availability_start_time !== undefined && availability_start_time !== null && availability_start_time.toString().trim() !== "") {
+            requestedWindow = computeOneHourWindow(availability_start_time);
+            if (!requestedWindow) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid availability_start_time format. Use HH:mm or h:mm AM/PM."
+                });
+            }
+        }
 
         // Step 2: Validate essential IDs & resolve Extra Service parent subscription
         const isExtra = (request_kind === "Extra") || !!parent_request_id;
@@ -445,17 +462,53 @@ const createResidentServiceRequestHandler = async (req, res) => {
 
         const { formattedDays, overallFromTime, overallToTime } = validationResult;
 
+        // Enforce full 1-hour availability window containment inside provider's shift(s)
+        if (requestedWindow && !isExtra && formattedDays.length > 0) {
+            for (const dayObj of formattedDays) {
+                const shifts = Array.isArray(dayObj.shifts) ? dayObj.shifts : [];
+                const fitsAnyShift = shifts.some((s) =>
+                    isWindowContainedInShift(
+                        requestedWindow.start_minutes,
+                        requestedWindow.end_minutes,
+                        s.from_time,
+                        s.to_time
+                    )
+                );
+                if (!fitsAnyShift) {
+                    return res.status(400).json({
+                        success: false,
+                        message: `Your 1-hour availability (${requestedWindow.start_time}–${requestedWindow.end_time}) must fall completely within the provider's offered shift on ${dayObj.day_title}.`
+                    });
+                }
+            }
+        }
+
+        const effectiveFromTime = requestedWindow ? requestedWindow.start_time : overallFromTime;
+        const effectiveToTime = requestedWindow ? requestedWindow.end_time : overallToTime;
+
         // Step 9: Build selected_days JSON matching existing project convention
+        const requestStartDate = start_date || getCachedClockSnapshot().app_date;
+        const isOneTimeReq = !isExtra && isOneTimeSubscription({
+            request_kind: "Regular",
+            service_type: service_type || "Regular",
+            repeat_type: repeat_type || "Weekly",
+        });
+        const oneTimeYmd = isOneTimeReq ? formatYmdSafe(requestStartDate) : null;
+
+        let normalizedExtraDates = [];
         let selectedDaysJson = "";
         if (isExtra) {
+            normalizedExtraDates = normalizeExtraDates(selected_dates, "Pending");
             selectedDaysJson = JSON.stringify({
                 request_kind: "Extra",
                 service_type: service_type || "One-Time",
                 repeat_type: repeat_type || "Weekly",
                 days: formattedDays,
+                availability_start_time: requestedWindow ? requestedWindow.start_time : null,
+                availability_end_time: requestedWindow ? requestedWindow.end_time : null,
                 extra_details: extra_details ? extra_details.toString().trim() : "",
                 parent_request_id: parent_request_id ? parseInt(parent_request_id, 10) : null,
-                selected_dates: Array.isArray(selected_dates) ? selected_dates : [],
+                selected_dates: normalizedExtraDates,
                 cancelled_dates: [],
                 visit_statuses: {}
             });
@@ -464,7 +517,14 @@ const createResidentServiceRequestHandler = async (req, res) => {
                 request_kind: "Regular",
                 service_type: service_type || "Regular",
                 repeat_type: repeat_type || "Weekly",
+                ...(oneTimeYmd ? {
+                    one_time_date: oneTimeYmd,
+                    end_date: oneTimeYmd,
+                    expiry_date: oneTimeYmd,
+                } : {}),
                 days: formattedDays,
+                availability_start_time: requestedWindow ? requestedWindow.start_time : null,
+                availability_end_time: requestedWindow ? requestedWindow.end_time : null,
                 extra_details: null,
                 parent_request_id: null,
                 selected_dates: [],
@@ -477,7 +537,6 @@ const createResidentServiceRequestHandler = async (req, res) => {
         const parsedPrice = price != null ? parseFloat(price) : (providerData.unit_price || 0);
         const finalPrice = isNaN(parsedPrice) ? 0 : parsedPrice;
         const finalPriceUnit = subservice.unit || "unit";
-        const requestStartDate = start_date || new Date().toISOString().split("T")[0];
 
         // Step 10: Start transaction to save ServiceRequests and Notifications safely
         await transaction.begin();
@@ -490,8 +549,8 @@ const createResidentServiceRequestHandler = async (req, res) => {
             .input("sub_service_id", sql.Int, subId)
             .input("start_date", sql.Date, requestStartDate)
             .input("selected_days", sql.NVarChar(sql.MAX), selectedDaysJson)
-            .input("from_time", sql.VarChar(5), overallFromTime)
-            .input("to_time", sql.VarChar(5), overallToTime)
+            .input("from_time", sql.VarChar(5), effectiveFromTime)
+            .input("to_time", sql.VarChar(5), effectiveToTime)
             .input("status", sql.NVarChar(20), "Pending")
             .input("service_price", sql.Decimal(10, 2), finalPrice)
             .input("price_unit", sql.VarChar(30), finalPriceUnit)
@@ -530,9 +589,22 @@ const createResidentServiceRequestHandler = async (req, res) => {
         const createdRequestId = requestInsertResult.recordset[0].request_id;
 
         // Step 11: Create Notification for Provider
-        const notificationTitle = isExtra ? "Extra service request" : "New service request";
+        let residentDisplayName = "Resident";
+        if (isExtra) {
+            const resNameRes = await new sql.Request(transaction)
+                .input("res_uid", sql.Int, resId)
+                .query("SELECT TOP 1 user_name FROM Users WHERE user_id = @res_uid");
+            if (resNameRes.recordset.length > 0 && resNameRes.recordset[0].user_name) {
+                residentDisplayName = resNameRes.recordset[0].user_name;
+            }
+        }
+        const notificationTitle = isExtra ? "New Extra Service Request" : "New service request";
         const notificationMessage = isExtra
-            ? `Extra ${subservice.name} requested for ${Array.isArray(selected_dates) ? selected_dates.length : 1} date(s).`
+            ? buildExtraGroupedNotificationMessage({
+                residentName: residentDisplayName,
+                subserviceName: subservice.name,
+                normalizedDates: normalizedExtraDates,
+            })
             : `A resident requested ${subservice.name}.`;
 
         const insertNotification = new sql.Request(transaction);
@@ -544,28 +616,36 @@ const createResidentServiceRequestHandler = async (req, res) => {
             .input("message", sql.NVarChar(500), notificationMessage)
             .input("sender_user_id", sql.Int, resId)
             .query(`
-                INSERT INTO Notifications
-                (
-                    user_id,
-                    request_id,
-                    notification_type,
-                    title,
-                    message,
-                    is_read,
-                    created_at,
-                    sender_user_id
+                IF NOT EXISTS (
+                    SELECT 1 FROM Notifications
+                    WHERE request_id = @request_id
+                      AND user_id = @user_id
+                      AND notification_type = @notification_type
                 )
-                VALUES
-                (
-                    @user_id,
-                    @request_id,
-                    @notification_type,
-                    @title,
-                    @message,
-                    0,
-                    CURRENT_TIMESTAMP,
-                    @sender_user_id
-                )
+                BEGIN
+                    INSERT INTO Notifications
+                    (
+                        user_id,
+                        request_id,
+                        notification_type,
+                        title,
+                        message,
+                        is_read,
+                        created_at,
+                        sender_user_id
+                    )
+                    VALUES
+                    (
+                        @user_id,
+                        @request_id,
+                        @notification_type,
+                        @title,
+                        @message,
+                        0,
+                        CURRENT_TIMESTAMP,
+                        @sender_user_id
+                    )
+                END
             `);
 
         // Commit transaction
@@ -610,7 +690,18 @@ router.put("/requests/:requestId", async (req, res) => {
         const requestId = parseInt(req.params.requestId, 10);
         const rawUserId = req.headers["x-user-id"] || req.body.resident_id;
         const currentUserId = parseInt(rawUserId, 10);
-        const { quantity, service_price, schedule, notes, start_date } = req.body;
+        const { quantity, service_price, schedule, notes, start_date, repeat_type, availability_start_time } = req.body;
+
+        let requestedWindow = null;
+        if (availability_start_time !== undefined && availability_start_time !== null && availability_start_time.toString().trim() !== "") {
+            requestedWindow = computeOneHourWindow(availability_start_time);
+            if (!requestedWindow) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid availability_start_time format. Use HH:mm or h:mm AM/PM."
+                });
+            }
+        }
 
         if (!requestId || isNaN(requestId)) {
             return res.status(400).json({ success: false, message: "Valid requestId is required." });
@@ -711,8 +802,49 @@ router.put("/requests/:requestId", async (req, res) => {
             }
         }
 
+        if (repeat_type != null && repeat_type.toString().trim() !== "") {
+            parsed.repeat_type = repeat_type.toString().trim();
+        }
+
+        if (requestedWindow) {
+            const checkDays = Array.isArray(parsed.days) ? parsed.days : [];
+            if ((parsed.request_kind || "Regular") !== "Extra" && checkDays.length > 0) {
+                for (const dayObj of checkDays) {
+                    const shifts = Array.isArray(dayObj.shifts) ? dayObj.shifts : [];
+                    const fitsAnyShift = shifts.some((s) => {
+                        const sTitle = typeof s === "object" && s !== null ? s.title : s;
+                        const def = defaultTimesForShift(sTitle);
+                        const fTime = (typeof s === "object" && s !== null && s.from_time) ? s.from_time : def.from_time;
+                        const tTime = (typeof s === "object" && s !== null && s.to_time) ? s.to_time : def.to_time;
+                        return isWindowContainedInShift(
+                            requestedWindow.start_minutes,
+                            requestedWindow.end_minutes,
+                            fTime,
+                            tTime
+                        );
+                    });
+                    if (!fitsAnyShift) {
+                        return res.status(400).json({
+                            success: false,
+                            message: `Your 1-hour availability (${requestedWindow.start_time}–${requestedWindow.end_time}) must fall completely within the provider's offered shift on ${dayObj.day_title}.`
+                        });
+                    }
+                }
+            }
+            parsed.availability_start_time = requestedWindow.start_time;
+            parsed.availability_end_time = requestedWindow.end_time;
+        }
+
         if (notes != null) {
             parsed.extra_details = notes.toString();
+        }
+        if (isOneTimeSubscription(parsed)) {
+            const updatedOneTimeDate = formatYmdSafe(start_date || sr.start_date || parsed.one_time_date || parsed.end_date);
+            if (updatedOneTimeDate) {
+                parsed.one_time_date = updatedOneTimeDate;
+                parsed.end_date = updatedOneTimeDate;
+                parsed.expiry_date = updatedOneTimeDate;
+            }
         }
 
         // Requirement: Price cannot be edited by the resident. Always retain provider-defined sr.service_price.
@@ -723,17 +855,22 @@ router.put("/requests/:requestId", async (req, res) => {
             .input("sd", sql.NVarChar(sql.MAX), JSON.stringify(parsed))
             .input("price", sql.Decimal(10, 2), newPrice);
 
-        let dateClause = "";
+        let extraClauses = "";
         if (start_date) {
             updateReq.input("sdate", sql.Date, start_date);
-            dateClause = ", start_date = @sdate";
+            extraClauses += ", start_date = @sdate";
+        }
+        if (requestedWindow) {
+            updateReq.input("ft", sql.VarChar(5), requestedWindow.start_time);
+            updateReq.input("tt", sql.VarChar(5), requestedWindow.end_time);
+            extraClauses += ", from_time = CAST(@ft AS time), to_time = CAST(@tt AS time)";
         }
 
         await updateReq.query(`
             UPDATE ServiceRequests
             SET selected_days = @sd,
                 service_price = @price
-                ${dateClause}
+                ${extraClauses}
             WHERE request_id = @req_id
         `);
 

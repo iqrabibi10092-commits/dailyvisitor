@@ -8,6 +8,7 @@ import '../../models/user_model.dart';
 import '../../services/api_service.dart';
 import '../../services/global.dart';
 import '../../widgets/profile_avatar.dart';
+import '../../widgets/user_reputation_sheet.dart';
 
 const int maxProfileImageBytes = 5 * 1024 * 1024; // 5 MB
 const List<String> allowedProfileImageExtensions = ['.jpg', '.jpeg', '.png'];
@@ -121,11 +122,49 @@ class _ProfileScreenState extends State<ProfileScreen> {
   bool _isLoadingProfile = false;
   bool _isSaving = false;
   String? _errorMessage;
+  double _avgRating = 0.0;
+  int _totalRatings = 0;
+  String? _latestReviewComment;
+  int _discontinuationCount = 0;
 
   @override
   void initState() {
     super.initState();
     _refreshUserProfile();
+    _loadReputationSummary();
+  }
+
+  Future<void> _loadReputationSummary() async {
+    final userId = currentUser?.userId;
+    if (userId == null) return;
+    try {
+      final getter = widget.apiGet ??
+          (String endpoint) => ApiService.get(endpoint);
+      final res = await getter('/api/ratings/user/$userId');
+      if (!mounted || res is! Map) return;
+      final rep = res['reputation'] is Map ? res['reputation'] as Map : const {};
+      final reviews = res['reviews'] is List ? res['reviews'] as List : const [];
+      final discont = res['discontinuation_feedback'] is List
+          ? res['discontinuation_feedback'] as List
+          : const [];
+      String? latestComment;
+      for (final r in reviews) {
+        if (r is Map && (r['comment'] ?? '').toString().trim().isNotEmpty) {
+          latestComment = r['comment'].toString().trim();
+          break;
+        }
+      }
+      setState(() {
+        _avgRating =
+            double.tryParse(rep['average_rating']?.toString() ?? '0') ?? 0.0;
+        _totalRatings =
+            int.tryParse(rep['total_ratings']?.toString() ?? '0') ?? 0;
+        _latestReviewComment = latestComment;
+        _discontinuationCount = discont.length;
+      });
+    } catch (_) {
+      // Keep default summary if offline/mocked
+    }
   }
 
   Future<void> _refreshUserProfile() async {
@@ -590,6 +629,97 @@ class _ProfileScreenState extends State<ProfileScreen> {
                             current!.gender!,
                           ),
                         ],
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                Card(
+                  elevation: 1,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(Icons.star_rounded, color: Colors.amber.shade700),
+                            const SizedBox(width: 8),
+                            const Expanded(
+                              child: Text(
+                                'My Reputation & Feedback',
+                                style: TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 4,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.amber.shade50,
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(color: Colors.amber.shade200),
+                              ),
+                              child: Text(
+                                _totalRatings > 0
+                                    ? '★ ${_avgRating.toStringAsFixed(1)} ($_totalRatings)'
+                                    : 'No ratings yet',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.bold,
+                                  color: Colors.amber.shade900,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        if ((_latestReviewComment ?? '').isNotEmpty) ...[
+                          const SizedBox(height: 8),
+                          Text(
+                            'Latest review: "$_latestReviewComment"',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontStyle: FontStyle.italic,
+                              color: Colors.grey.shade700,
+                            ),
+                          ),
+                        ],
+                        if (_discontinuationCount > 0) ...[
+                          const SizedBox(height: 6),
+                          Text(
+                            'Discontinuation feedback records: $_discontinuationCount (separate from star rating)',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: Colors.red.shade700,
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 10),
+                        SizedBox(
+                          width: double.infinity,
+                          child: OutlinedButton.icon(
+                            onPressed: current?.userId == null
+                                ? null
+                                : () => showUserReputationSheet(
+                                      context,
+                                      userId: current!.userId!,
+                                      userName: current.userName,
+                                      userImage: current.userImage,
+                                      roleLabel: roleLabel,
+                                    ),
+                            icon: const Icon(Icons.reviews_outlined, size: 18),
+                            label: const Text(
+                              'View All Reviews & Discontinuation Feedback',
+                            ),
+                          ),
+                        ),
                       ],
                     ),
                   ),

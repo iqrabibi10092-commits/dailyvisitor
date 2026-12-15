@@ -37,8 +37,8 @@ class CustomerAddressModel {
           ? (json['longitude'] as num).toDouble()
           : null,
       locationType: json['location_type']?.toString() ?? 'Home',
-      formattedAddress: json['formatted_address']?.toString() ??
-          'Address not available',
+      formattedAddress:
+          json['formatted_address']?.toString() ?? 'Address not available',
     );
   }
 }
@@ -101,11 +101,17 @@ class CustomerSubscribedServiceModel {
   factory CustomerSubscribedServiceModel.fromJson(Map<String, dynamic> json) {
     final rawDays = json['delivery_days'];
     final days = rawDays is List
-        ? rawDays.map((e) => e.toString().trim()).where((s) => s.isNotEmpty).toList()
+        ? rawDays
+              .map((e) => e.toString().trim())
+              .where((s) => s.isNotEmpty)
+              .toList()
         : <String>[];
     final rawVisits = json['visits'];
     final parsedVisits = rawVisits is List
-        ? rawVisits.whereType<Map>().map((m) => Map<String, dynamic>.from(m)).toList()
+        ? rawVisits
+              .whereType<Map>()
+              .map((m) => Map<String, dynamic>.from(m))
+              .toList()
         : <Map<String, dynamic>>[];
 
     return CustomerSubscribedServiceModel(
@@ -114,7 +120,8 @@ class CustomerSubscribedServiceModel {
           : int.tryParse(json['request_id']?.toString() ?? '0') ?? 0,
       serviceName: json['service_name']?.toString() ?? '',
       parentService: json['parent_service']?.toString() ?? '',
-      displayService: json['display_service']?.toString() ??
+      displayService:
+          json['display_service']?.toString() ??
           (json['service_name']?.toString() ?? 'Service'),
       subserviceUnit: json['subservice_unit']?.toString() ?? '',
       status: json['status']?.toString() ?? 'Active',
@@ -139,9 +146,9 @@ class CustomerSubscribedServiceModel {
           : null,
       temporaryPauses: json['temporary_pauses'] is List
           ? (json['temporary_pauses'] as List)
-              .whereType<Map>()
-              .map((m) => Map<String, dynamic>.from(m))
-              .toList()
+                .whereType<Map>()
+                .map((m) => Map<String, dynamic>.from(m))
+                .toList()
           : const [],
       isTemporarilyPausedToday: json['is_temporarily_paused_today'] == true,
       visits: parsedVisits,
@@ -153,6 +160,12 @@ class CustomerSubscribedServiceModel {
           : null,
     );
   }
+
+  String get residentName => residentName;
+
+  String? get residentImage => null;
+
+  int get residentId => residentId;
 }
 
 class ProviderLiveLocationModel {
@@ -234,10 +247,14 @@ class ProviderCustomerModel {
       address: CustomerAddressModel.fromJson(rawAddress),
       services: rawServices
           .whereType<Map>()
-          .map((item) => CustomerSubscribedServiceModel.fromJson(
-              Map<String, dynamic>.from(item)))
+          .map(
+            (item) => CustomerSubscribedServiceModel.fromJson(
+              Map<String, dynamic>.from(item),
+            ),
+          )
           .toList(),
-      geofenceStatus: json['geofence_status']?.toString().toLowerCase() ?? 'unknown',
+      geofenceStatus:
+          json['geofence_status']?.toString().toLowerCase() ?? 'unknown',
       distanceMeters: json['distance_meters'] is int
           ? json['distance_meters'] as int
           : int.tryParse(json['distance_meters']?.toString() ?? ''),
@@ -245,4 +262,3 @@ class ProviderCustomerModel {
     );
   }
 }
-

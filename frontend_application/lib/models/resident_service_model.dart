@@ -66,6 +66,8 @@ class ResidentServiceModel {
 
   String price;
   String status;
+  String? availabilityStartTime;
+  String? availabilityEndTime;
 
   ResidentServiceModel({
     required this.serviceName,
@@ -79,6 +81,8 @@ class ResidentServiceModel {
     required this.extraServices,
     required this.price,
     required this.status,
+    this.availabilityStartTime,
+    this.availabilityEndTime,
   });
 }
 

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../models/provider_visit_model.dart';
 import '../../widgets/attendance_status_badge.dart';
 import '../../widgets/profile_avatar.dart';
+import '../../widgets/rating_dialog.dart';
 import 'provider_visit_details.dart';
 
 class ProviderVisitCard extends StatelessWidget {
@@ -15,6 +16,7 @@ class ProviderVisitCard extends StatelessWidget {
   final VoidCallback? onTakeBack;
   final VoidCallback? onNeither;
   final VoidCallback? onArrangeAlternative;
+  final VoidCallback? onRateResident;
   final bool canStart;
   final String? cantStartReason;
 
@@ -29,6 +31,7 @@ class ProviderVisitCard extends StatelessWidget {
     this.onTakeBack,
     this.onNeither,
     this.onArrangeAlternative,
+    this.onRateResident,
     this.canStart = true,
     this.cantStartReason,
   });
@@ -60,6 +63,10 @@ class ProviderVisitCard extends StatelessWidget {
           priorityRank: visit.priorityRank,
           priorityReason: visit.priorityReason,
           residentImage: visit.residentImage,
+          attendanceId: visit.attendanceId,
+          attendanceStatus: visit.attendanceStatus,
+          residentId: visit.residentId,
+          myRating: visit.myRating,
         ),
       ),
     );
@@ -732,6 +739,39 @@ class ProviderVisitCard extends StatelessWidget {
           child: const Text(
             'Arrange co-service provider for this date',
             style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+          ),
+        ),
+      );
+    }
+
+    if ((visit.attendanceStatus == 'Confirmed' ||
+            visit.attendanceStatus == 'Auto-confirmed') &&
+        visit.attendanceId != null) {
+      final hasRating = visit.myRating != null && visit.myRating!['stars'] != null;
+      return Builder(
+        builder: (context) => SizedBox(
+          width: double.infinity,
+          child: OutlinedButton.icon(
+            key: Key('visit_rate_resident_btn_${visit.attendanceId}'),
+            onPressed: onRateResident ??
+                () => showRatingDialog(
+                      context,
+                      attendanceId: visit.attendanceId!,
+                      targetName: visit.clientName,
+                      targetRoleLabel: 'Resident',
+                      existingRating: visit.myRating,
+                    ),
+            icon: Icon(
+              hasRating ? Icons.edit : Icons.star_rate_rounded,
+              color: Colors.amber.shade800,
+              size: 18,
+            ),
+            label: Text(
+              hasRating
+                  ? 'Edit Rating (★ ${visit.myRating!['stars']})'
+                  : 'Rate Resident',
+              style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold),
+            ),
           ),
         ),
       );

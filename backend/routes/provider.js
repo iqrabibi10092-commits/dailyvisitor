@@ -11,6 +11,7 @@ const {
     processExpiredConfirmations,
     formatAttendanceRow,
 } = require("../utils/attendance_service");
+const { ensureRatingsSchema, formatRatingRow } = require("../utils/ratings_service");
 
 const {
     normalizeShiftKey,
@@ -1482,26 +1483,44 @@ router.put("/service/:provider_id", async (req, res) => {
  *           type: integer
  */
 const deactivateHandler = async (req, res) => {
+    const providerId = parseInt(req.params.provider_id, 10);
+    if (isNaN(providerId) || providerId <= 0) {
+        return res.status(400).json({
+            success: false,
+            message: "Invalid provider_id"
+        });
+    }
+
+    const rawUserId =
+        req.headers["x-user-id"] ||
+        req.headers["user-id"] ||
+        req.body.user_id ||
+        req.query.user_id;
+    const callerUserId = rawUserId ? parseInt(rawUserId, 10) : null;
+
+    const pool = await poolPromise;
+    const transaction = new sql.Transaction(pool);
+
     try {
-        const providerId = parseInt(req.params.provider_id);
-        const rawUserId =
-            req.headers["x-user-id"] ||
-            req.headers["user-id"] ||
-            req.body.user_id ||
-            req.query.user_id;
-        const callerUserId = rawUserId ? parseInt(rawUserId, 10) : null;
+        await transaction.begin();
 
-        const pool = await poolPromise;
-
-        const offeringResult = await pool.request()
+        const offeringResult = await new sql.Request(transaction)
             .input("provider_id", sql.Int, providerId)
             .query(`
-                SELECT provider_id, user_id, subservice_id, is_active
-                FROM ServiceProviders
-                WHERE provider_id = @provider_id
+                SELECT
+                    sp.provider_id,
+                    sp.user_id,
+                    sp.subservice_id,
+                    sp.is_active,
+                    s.name AS subservice_name,
+                    s.service_name AS parent_service_name
+                FROM ServiceProviders sp WITH (UPDLOCK, HOLDLOCK)
+                LEFT JOIN SubService s ON sp.subservice_id = s.Id
+                WHERE sp.provider_id = @provider_id
             `);
 
         if (offeringResult.recordset.length === 0) {
+            await transaction.rollback();
             return res.status(404).json({
                 success: false,
                 message: "Provider service not found"
@@ -1512,25 +1531,14 @@ const deactivateHandler = async (req, res) => {
 
         // Authorization check: must own this offering
         if (callerUserId && offering.user_id !== callerUserId) {
+            await transaction.rollback();
             return res.status(403).json({
                 success: false,
                 message: "Unauthorized: You do not have permission to modify another provider's offering"
             });
         }
 
-        // Check active / pending commitments without cancelling them
-        const commitmentResult = await pool.request()
-            .input("provider_id", sql.Int, providerId)
-            .query(`
-                SELECT COUNT(*) AS active_count
-                FROM ServiceRequests
-                WHERE provider_id = @provider_id
-                  AND status IN ('Accepted', 'Pending')
-            `);
-
-        const activeCount = commitmentResult.recordset[0].active_count || 0;
-
-        await pool.request()
+        await new sql.Request(transaction)
             .input("provider_id", sql.Int, providerId)
             .query(`
                 UPDATE ServiceProviders
@@ -1538,18 +1546,181 @@ const deactivateHandler = async (req, res) => {
                 WHERE provider_id = @provider_id
             `);
 
+        const commitmentResult = await new sql.Request(transaction)
+            .input("provider_id", sql.Int, providerId)
+            .input("owner_user_id", sql.Int, offering.user_id)
+            .input("subservice_id", sql.Int, offering.subservice_id)
+            .query(`
+                SELECT
+                    request_id,
+                    resident_id,
+                    provider_id,
+                    sub_service_id,
+                    status,
+                    selected_days
+                FROM ServiceRequests WITH (UPDLOCK, HOLDLOCK)
+                WHERE (
+                    provider_id = @provider_id
+                    OR (provider_id = @owner_user_id AND sub_service_id = @subservice_id)
+                )
+                  AND status IN ('Accepted', 'In Progress', 'Pending')
+            `);
+
+        const commitments = commitmentResult.recordset || [];
+        const todayStr = getAppTodayDateString();
+        const nowIso = new Date().toISOString();
+        const serviceDisplayName = offering.subservice_name || offering.parent_service_name || "Service";
+
+        let terminatedCount = 0;
+        const residentNotificationTargets = new Map();
+
+        for (const sr of commitments) {
+            const lc = getLifecycleInfo(sr.selected_days);
+            if (lc.is_ended) {
+                continue;
+            }
+
+            let parsed = {};
+            if (sr.selected_days) {
+                const rawStr = sr.selected_days.toString().trim();
+                if (rawStr.startsWith("{") || rawStr.startsWith("[")) {
+                    try {
+                        const tmp = JSON.parse(rawStr);
+                        parsed = Array.isArray(tmp) ? { days: tmp } : (tmp && typeof tmp === "object" ? tmp : {});
+                    } catch (_) {
+                        parsed = {};
+                    }
+                } else if (rawStr.length > 0) {
+                    const dayTitles = rawStr.split(",").map((s) => s.trim()).filter(Boolean);
+                    parsed = {
+                        days: dayTitles.map((dayTitle) => ({
+                            day_title: dayTitle,
+                            shifts: [{ title: "Morning" }]
+                        }))
+                    };
+                }
+            }
+
+            const existingLc = (parsed.subscription_lifecycle && typeof parsed.subscription_lifecycle === "object")
+                ? parsed.subscription_lifecycle
+                : {};
+
+            parsed.subscription_lifecycle = {
+                ...existingLc,
+                state: "Ended",
+                ended_from_date: todayStr,
+                reason: "Service discontinued by provider",
+                initiator_user_id: offering.user_id,
+                initiator_role: "PROVIDER",
+                status: "Approved",
+                terminated_by_deactivation: true,
+                ended_at: nowIso
+            };
+
+            const isPending = (sr.status || "").toString().trim().toLowerCase() === "pending";
+            if (isPending) {
+                await new sql.Request(transaction)
+                    .input("request_id", sql.Int, sr.request_id)
+                    .input("selected_days", sql.NVarChar(sql.MAX), JSON.stringify(parsed))
+                    .query(`
+                        UPDATE ServiceRequests
+                        SET status = 'Rejected',
+                            selected_days = @selected_days
+                        WHERE request_id = @request_id
+                    `);
+            } else {
+                await new sql.Request(transaction)
+                    .input("request_id", sql.Int, sr.request_id)
+                    .input("selected_days", sql.NVarChar(sql.MAX), JSON.stringify(parsed))
+                    .query(`
+                        UPDATE ServiceRequests
+                        SET selected_days = @selected_days
+                        WHERE request_id = @request_id
+                    `);
+            }
+
+            await new sql.Request(transaction)
+                .input("request_id", sql.Int, sr.request_id)
+                .query(`
+                    IF OBJECT_ID('dbo.TemporaryServicePauses', 'U') IS NOT NULL
+                    BEGIN
+                        UPDATE TemporaryServicePauses
+                        SET status = 'Cancelled',
+                            updated_at = SYSDATETIME()
+                        WHERE request_id = @request_id
+                          AND status IN ('Active', 'Scheduled')
+                    END
+                `);
+
+            terminatedCount++;
+            if (sr.resident_id && !residentNotificationTargets.has(sr.resident_id)) {
+                residentNotificationTargets.set(sr.resident_id, sr.request_id);
+            }
+        }
+
+        let notifiedCount = 0;
+        const notifTitle = `Service Discontinued: ${serviceDisplayName}`.substring(0, 100);
+        const notifMessage = "Your provider has discontinued this service. Future deliveries for this service have been stopped.";
+
+        for (const [residentId, repRequestId] of residentNotificationTargets.entries()) {
+            const insertRes = await new sql.Request(transaction)
+                .input("user_id", sql.Int, residentId)
+                .input("request_id", sql.Int, repRequestId)
+                .input("notification_type", sql.NVarChar(30), "TerminationApproved")
+                .input("title", sql.NVarChar(100), notifTitle)
+                .input("message", sql.NVarChar(500), notifMessage)
+                .input("service_date", sql.Date, todayStr)
+                .input("sender_user_id", sql.Int, offering.user_id)
+                .query(`
+                    IF NOT EXISTS (
+                        SELECT 1
+                        FROM Notifications
+                        WHERE user_id = @user_id
+                          AND request_id = @request_id
+                          AND notification_type = @notification_type
+                          AND message = @message
+                    )
+                    BEGIN
+                        INSERT INTO Notifications (
+                            user_id, request_id, notification_type, title, message,
+                            is_read, created_at, service_date, sender_user_id
+                        )
+                        VALUES (
+                            @user_id, @request_id, @notification_type, @title, @message,
+                            0, SYSDATETIME(), @service_date, @sender_user_id
+                        );
+                        SELECT 1 AS inserted;
+                    END
+                    ELSE
+                    BEGIN
+                        SELECT 0 AS inserted;
+                    END
+                `);
+
+            if (insertRes.recordset[0] && insertRes.recordset[0].inserted === 1) {
+                notifiedCount++;
+            }
+        }
+
+        await transaction.commit();
+
         return res.status(200).json({
             success: true,
             message: "Service offering deactivated successfully.",
             provider_id: providerId,
             is_active: false,
-            active_commitments: activeCount,
-            note: activeCount > 0
-                ? `You have ${activeCount} active or pending resident commitments. Existing requests and scheduled visits will not be cancelled.`
+            active_commitments: commitments.length,
+            terminated_subscriptions: terminatedCount,
+            notified_residents: notifiedCount,
+            note: terminatedCount > 0
+                ? `${terminatedCount} active or pending subscription(s) were ended, future deliveries stopped, and ${notifiedCount} resident(s) notified.`
                 : null
         });
 
     } catch (error) {
+        try {
+            await transaction.rollback();
+        } catch (_) { }
         console.error("Deactivate provider service error:", error);
         return res.status(500).json({
             success: false,
@@ -2186,16 +2357,45 @@ async function getProviderCustomersHandler(req, res) {
             }
         }
         if (custReqIds.length > 0) {
+            await ensureRatingsSchema(pool);
             const attRes = await pool.request()
                 .input("today_date", sql.Date, todayPakistanDate)
+                .input("prov_uid", sql.Int, providerUserId)
                 .query(`
-                    SELECT *, DATEDIFF(second, SYSUTCDATETIME(), confirmation_deadline) AS seconds_remaining
-                    FROM DeliveryAttendances
-                    WHERE delivery_date = @today_date
-                      AND request_id IN (${custReqIds.join(",")})
+                    SELECT
+                        da.*,
+                        DATEDIFF(second, SYSUTCDATETIME(), da.confirmation_deadline) AS seconds_remaining,
+                        dr.rating_id AS my_rating_id,
+                        dr.stars AS my_rating_stars,
+                        dr.comment AS my_rating_comment,
+                        dr.created_at AS my_rating_created_at,
+                        dr.updated_at AS my_rating_updated_at
+                    FROM DeliveryAttendances da
+                    LEFT JOIN DeliveryRatings dr
+                        ON da.attendance_id = dr.attendance_id
+                       AND dr.rater_user_id = @prov_uid
+                    WHERE da.delivery_date = @today_date
+                      AND da.request_id IN (${custReqIds.join(",")})
                 `);
             for (const a of attRes.recordset) {
-                todayAttMap.set(a.request_id, formatAttendanceRow(a));
+                const formattedAtt = formatAttendanceRow(a);
+                formattedAtt.my_rating = a.my_rating_id
+                    ? formatRatingRow({
+                        rating_id: a.my_rating_id,
+                        attendance_id: a.attendance_id,
+                        request_id: a.request_id,
+                        rater_user_id: providerUserId,
+                        ratee_user_id: a.resident_id,
+                        rater_role: "PROVIDER",
+                        service_name: a.service_name,
+                        delivery_date: a.delivery_date,
+                        stars: a.my_rating_stars,
+                        comment: a.my_rating_comment,
+                        created_at: a.my_rating_created_at,
+                        updated_at: a.my_rating_updated_at,
+                    })
+                    : null;
+                todayAttMap.set(a.request_id, formattedAtt);
             }
         }
         for (const c of customersMap.values()) {

@@ -8,6 +8,7 @@ import '../../widgets/termination_notification_card.dart';
 import '../../widgets/text_input_dialog.dart';
 
 import '../../services/api_service.dart';
+import '../../services/app_clock_service.dart';
 import '../../services/global.dart';
 import '../../services/map_search_service.dart';
 import '../../widgets/delivery_confirmation_card.dart';
@@ -414,7 +415,7 @@ class _ResidentNotificationsState extends State<ResidentNotifications> {
   }
 
   String _formatToday() {
-    final now = DateTime.now();
+    final now = AppClockService.instance.now;
     return '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
   }
 
@@ -1607,7 +1608,7 @@ class _ServiceNearDetailsSheetState extends State<_ServiceNearDetailsSheet> {
           final nextNotif = updated.first;
           setState(() {
             _notification = nextNotif;
-            _lastRefreshedAt = DateTime.now();
+            _lastRefreshedAt = AppClockService.instance.now;
           });
           _fitMapCamera();
         }

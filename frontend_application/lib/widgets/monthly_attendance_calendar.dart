@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../services/app_clock_service.dart';
 import 'attendance_status_badge.dart';
 import 'profile_avatar.dart';
 
@@ -55,7 +56,7 @@ class _MonthlyAttendanceCalendarState extends State<MonthlyAttendanceCalendar> {
       return;
     }
 
-    final now = DateTime.now();
+    final now = AppClockService.instance.now;
     final todayStr =
         '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
     if (todayStr.startsWith(prefix)) {
@@ -390,6 +391,19 @@ class _MonthlyAttendanceCalendarState extends State<MonthlyAttendanceCalendar> {
                         color: Colors.grey.shade700,
                       ),
                     ),
+                    if (item['is_alternative_handled'] == true &&
+                        (item['handled_by_name'] ?? '').toString().trim().isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: Text(
+                          'Handled / Received by ${item['handled_by_name']}',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: Color(0xFF0369A1),
+                          ),
+                        ),
+                      ),
                   ],
                 ),
               ),

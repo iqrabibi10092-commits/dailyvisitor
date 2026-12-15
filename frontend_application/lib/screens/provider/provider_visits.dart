@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../models/provider_visit_model.dart';
 import '../../services/api_service.dart';
+import '../../services/app_clock_service.dart';
 import '../../services/global.dart';
 import 'provider_visit_details.dart';
 import 'provider_visit_card.dart';
@@ -82,7 +83,7 @@ class ProviderVisits extends StatefulWidget {
 }
 
 class _ProviderVisitsState extends State<ProviderVisits> {
-  DateTime selectedDate = DateTime.now();
+  DateTime selectedDate = AppClockService.instance.now;
   bool isFilteringByDate = true;
   List<ProviderVisitModel> visits = [];
   bool isLoading = true;
@@ -214,13 +215,13 @@ class _ProviderVisitsState extends State<ProviderVisits> {
 
   void _goToToday() {
     setState(() {
-      selectedDate = DateTime.now();
+      selectedDate = AppClockService.instance.now;
     });
     loadVisits();
   }
 
   Future<void> _chooseDate() async {
-    final today = DateTime.now();
+    final today = AppClockService.instance.now;
     final selected = await showDatePicker(
       context: context,
       initialDate: selectedDate,
@@ -419,9 +420,9 @@ class _ProviderVisitsState extends State<ProviderVisits> {
   }
 
   bool _canStart(ProviderVisitModel visit) {
-    final todayStr = serverTodayDate ?? _formatDate(DateTime.now());
+    final todayStr = serverTodayDate ?? _formatDate(AppClockService.instance.now);
     final isToday = (visit.date == todayStr) ||
-        (visit.date == _formatDate(DateTime.now())) ||
+        (visit.date == _formatDate(AppClockService.instance.now)) ||
         (isFilteringByDate && visit.date == _serviceDate && _serviceDate == todayStr);
     if (!isToday) {
       return false;
@@ -612,7 +613,7 @@ class _ProviderVisitsState extends State<ProviderVisits> {
                   ),
                   Row(
                     children: [
-                      if (_formatDate(selectedDate) != _formatDate(DateTime.now())) ...[
+                      if (_formatDate(selectedDate) != _formatDate(AppClockService.instance.now)) ...[
                         OutlinedButton(
                           onPressed: _goToToday,
                           style: OutlinedButton.styleFrom(
@@ -1166,9 +1167,9 @@ class _ProviderVisitsState extends State<ProviderVisits> {
   }
 
   String? _cantStartReason(ProviderVisitModel visit) {
-    final todayStr = serverTodayDate ?? _formatDate(DateTime.now());
+    final todayStr = serverTodayDate ?? _formatDate(AppClockService.instance.now);
     final isToday = (visit.date == todayStr) ||
-        (visit.date == _formatDate(DateTime.now())) ||
+        (visit.date == _formatDate(AppClockService.instance.now)) ||
         (isFilteringByDate && visit.date == _serviceDate && _serviceDate == todayStr);
     if (!isToday) {
       return 'Scheduled for future date (' + visit.date + ')';

@@ -2,6 +2,12 @@ const express = require("express");
 const { sql, poolPromise } = require("../db");
 const { calculateDistanceMeters } = require("../utils/proximity_helper");
 const { processExpiredConfirmations, ensureAttendanceSchema } = require("../utils/attendance_service");
+const { ensureRatingsSchema } = require("../utils/ratings_service");
+const {
+    normalizeExtraDates,
+    computeExtraGroupSummary,
+    buildExtraSummaryLines,
+} = require("../utils/extra_dates_helper");
 
 const router = express.Router();
 
@@ -160,6 +166,7 @@ router.get("/:userId", async (req, res) => {
                     strq.created_at AS term_created_at,
                     strq.responded_at AS term_responded_at,
                     sr.status AS request_status,
+                    sr.resident_id AS request_resident_id,
                     sr.selected_days AS request_selected_days,
                     s.name AS service_name,
                     da.attendance_id AS da_attendance_id,
@@ -178,6 +185,7 @@ router.get("/:userId", async (req, res) => {
                     u_sender.user_name AS sender_user_name,
                     u_sender.user_image AS sender_user_image,
                     u_prov.user_image AS provider_user_image,
+                    u_res.user_name AS resident_user_name,
                     u_res.user_image AS resident_user_image,
                     addr_res.title AS resident_house_name,
                     addr_res.area AS resident_area,
@@ -230,6 +238,38 @@ router.get("/:userId", async (req, res) => {
                 WHERE n.user_id = @user_id
                 ORDER BY n.created_at DESC
             `);
+
+        await ensureRatingsSchema(pool);
+        const senderIds = [
+            ...new Set(
+                result.recordset
+                    .map((r) => Number(r.sender_user_id || r.request_resident_id))
+                    .filter((id) => !Number.isNaN(id) && id > 0)
+            ),
+        ];
+        const senderRatingsMap = new Map();
+        if (senderIds.length > 0) {
+            const ratingReq = pool.request();
+            const placeholders = senderIds.map((id, idx) => {
+                ratingReq.input(`suid_${idx}`, sql.Int, id);
+                return `@suid_${idx}`;
+            });
+            const senderRatingsRes = await ratingReq.query(`
+                SELECT
+                    ratee_user_id,
+                    COUNT(*) AS total_ratings,
+                    ROUND(AVG(CAST(stars AS DECIMAL(4,2))), 1) AS average_rating
+                FROM DeliveryRatings
+                WHERE ratee_user_id IN (${placeholders.join(",")})
+                GROUP BY ratee_user_id
+            `);
+            for (const rr of senderRatingsRes.recordset) {
+                senderRatingsMap.set(Number(rr.ratee_user_id), {
+                    average_rating: rr.average_rating != null ? Number(rr.average_rating) : 0.0,
+                    total_ratings: Number(rr.total_ratings || 0),
+                });
+            }
+        }
 
         // Format each notification to match Flutter contract
         const formattedNotifications = result.recordset.map((row) => {
@@ -339,6 +379,17 @@ router.get("/:userId", async (req, res) => {
                 }
             }
 
+            const isExtraReq = requestKind === "Extra";
+            const normalizedSelectedDates = isExtraReq
+                ? normalizeExtraDates(selectedDates, row.request_status || "Pending")
+                : selectedDates;
+            const extraSummary = isExtraReq
+                ? computeExtraGroupSummary(normalizedSelectedDates)
+                : null;
+            const effectiveRequestStatus = (isExtraReq && row.notification_type === "RequestPending" && extraSummary && extraSummary.pending_count > 0)
+                ? "Pending"
+                : (row.request_status || null);
+
             return {
                 notification_id: row.notification_id,
                 user_id: row.user_id,
@@ -365,9 +416,11 @@ router.get("/:userId", async (req, res) => {
                     : "",
                 proposal_date: row.service_date ? (typeof row.service_date === 'string' ? row.service_date.substring(0, 10) : new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Karachi' }).format(new Date(row.service_date))) : null,
                 service_date: row.service_date ? (typeof row.service_date === 'string' ? row.service_date.substring(0, 10) : new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Karachi' }).format(new Date(row.service_date))) : null,
-                sender_user_id: row.sender_user_id || null,
-                sender_name: row.sender_user_name || null,
-                sender_image: row.sender_user_image || null,
+                sender_user_id: row.sender_user_id || (row.notification_type === "RequestPending" ? row.request_resident_id : null) || null,
+                sender_name: row.sender_user_name || (row.notification_type === "RequestPending" ? row.resident_user_name : null) || null,
+                sender_image: row.sender_user_image || (row.notification_type === "RequestPending" ? row.resident_user_image : null) || null,
+                sender_average_rating: (senderRatingsMap.get(Number(row.sender_user_id || row.request_resident_id)) || {}).average_rating ?? 0.0,
+                sender_total_ratings: (senderRatingsMap.get(Number(row.sender_user_id || row.request_resident_id)) || {}).total_ratings ?? 0,
                 provider_image: row.provider_user_image || null,
                 resident_image: row.resident_user_image || null,
                 proposed_provider_id: row.sender_user_id || null,
@@ -379,9 +432,19 @@ router.get("/:userId", async (req, res) => {
                 delivery_address: parsedAddr || null,
                 notes: parsedNotes || null,
                 shift: shift || null,
-                request_status: row.request_status || null,
+                request_status: effectiveRequestStatus,
                 request_kind: requestKind,
-                selected_dates: selectedDates,
+                selected_dates: normalizedSelectedDates,
+                extra_group_status: extraSummary ? extraSummary.group_status : null,
+                extra_counts: extraSummary
+                    ? {
+                        total: extraSummary.total_count,
+                        pending: extraSummary.pending_count,
+                        accepted: extraSummary.accepted_count,
+                        rejected: extraSummary.rejected_count,
+                    }
+                    : null,
+                extra_summary_lines: isExtraReq ? buildExtraSummaryLines(normalizedSelectedDates) : [],
                 extra_details: extraDetails,
                 related_notification_id: row.related_notification_id || null,
                 arrangement_status: row.arrangement_status || null,

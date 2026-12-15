@@ -1,6 +1,10 @@
 const express = require("express");
 const { sql, poolPromise } = require("../db");
+const { getCachedClockSnapshot } = require("../utils/app_clock_service");
 const { getLifecycleInfo, shouldSkipDeliveryForLifecycle, isVisitRecordedForDate } = require("./subscription_termination");
+const { resolveAlternateAssignmentForDate } = require("../utils/alternate_assignment_helper");
+const { getOneTimeScheduledDate, isOneTimeSubscription, isOneTimeExpired } = require("../utils/one_time_subscription_helper");
+const { isExtraDateAccepted } = require("../utils/extra_dates_helper");
 const { fetchActivePausesMapByRequestIds, getTemporaryPauseStatusForDate } = require("../utils/temporary_pause_service");
 const {
     normalizeShiftKey,
@@ -14,6 +18,7 @@ const {
     markProviderCompleted,
     formatAttendanceRow,
 } = require("../utils/attendance_service");
+const { ensureRatingsSchema, formatRatingRow } = require("../utils/ratings_service");
 
 const router = express.Router();
 
@@ -73,21 +78,14 @@ function calculateDistanceMeters(lat1, lon1, lat2, lon2) {
 // Helper: Get Local Date String (YYYY-MM-DD) in Application Timezone (Asia/Karachi, UTC+5)
 // ============================================================
 function getAppTodayDateString() {
-    const now = new Date();
-    return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Karachi" }).format(now);
+    return getCachedClockSnapshot().app_date;
 }
 
 // ============================================================
 // Helper: Get Local Time String (HH:mm) in Application Timezone (Asia/Karachi, UTC+5)
 // ============================================================
 function getAppCurrentTimeString() {
-    const now = new Date();
-    return new Intl.DateTimeFormat("en-GB", {
-        timeZone: "Asia/Karachi",
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false
-    }).format(now);
+    return getCachedClockSnapshot().app_time;
 }
 
 // ============================================================
@@ -260,6 +258,7 @@ async function getPrioritizedVisits(pool, providerUserId, targetDate, providerId
                 sp.provider_id AS resolved_sp_provider_id,
                 sp.user_id AS provider_user_id,
                 sp.service_radius_km,
+                sp.is_active AS sp_is_active,
                 u_prov.user_name AS provider_name,
 
                 addr_prov.latitude AS provider_lat,
@@ -271,7 +270,8 @@ async function getPrioritizedVisits(pool, providerUserId, targetDate, providerId
                 SELECT TOP 1
                     sp.provider_id,
                     sp.user_id,
-                    sp.service_radius_km
+                    sp.service_radius_km,
+                    sp.is_active
                 FROM ServiceProviders sp
                 WHERE sp.provider_id = sr.provider_id
                    OR (sp.user_id = sr.provider_id AND sp.subservice_id = sr.sub_service_id)
@@ -346,16 +346,45 @@ async function getPrioritizedVisits(pool, providerUserId, targetDate, providerId
     if (rows.length > 0) {
         const reqIds = rows.map((r) => r.request_id).filter(Boolean);
         if (reqIds.length > 0) {
+            await ensureRatingsSchema(pool);
             const attRes = await pool.request()
                 .input("ddate", sql.Date, targetDate)
+                .input("prov_uid", sql.Int, providerUserId)
                 .query(`
-                    SELECT *, DATEDIFF(second, SYSUTCDATETIME(), confirmation_deadline) AS seconds_remaining
-                    FROM DeliveryAttendances
-                    WHERE delivery_date = @ddate
-                      AND request_id IN (${reqIds.join(",")})
+                    SELECT
+                        da.*,
+                        DATEDIFF(second, SYSUTCDATETIME(), da.confirmation_deadline) AS seconds_remaining,
+                        dr.rating_id AS my_rating_id,
+                        dr.stars AS my_rating_stars,
+                        dr.comment AS my_rating_comment,
+                        dr.created_at AS my_rating_created_at,
+                        dr.updated_at AS my_rating_updated_at
+                    FROM DeliveryAttendances da
+                    LEFT JOIN DeliveryRatings dr
+                        ON da.attendance_id = dr.attendance_id
+                       AND dr.rater_user_id = @prov_uid
+                    WHERE da.delivery_date = @ddate
+                      AND da.request_id IN (${reqIds.join(",")})
                 `);
             for (const a of attRes.recordset) {
-                attendanceByReqId.set(a.request_id, formatAttendanceRow(a));
+                const formattedAtt = formatAttendanceRow(a);
+                formattedAtt.my_rating = a.my_rating_id
+                    ? formatRatingRow({
+                        rating_id: a.my_rating_id,
+                        attendance_id: a.attendance_id,
+                        request_id: a.request_id,
+                        rater_user_id: providerUserId,
+                        ratee_user_id: a.resident_id,
+                        rater_role: "PROVIDER",
+                        service_name: a.service_name,
+                        delivery_date: a.delivery_date,
+                        stars: a.my_rating_stars,
+                        comment: a.my_rating_comment,
+                        created_at: a.my_rating_created_at,
+                        updated_at: a.my_rating_updated_at,
+                    })
+                    : null;
+                attendanceByReqId.set(a.request_id, formattedAtt);
             }
         }
     }
@@ -411,6 +440,15 @@ async function getPrioritizedVisits(pool, providerUserId, targetDate, providerId
             if (shouldSkipDeliveryForLifecycle(parsed, targetDate, v, activePausesMap.get(row.request_id))) {
                 continue;
             }
+            if ((row.sp_is_active === false || row.sp_is_active === 0) && !isVisitRecordedForDate(v)) {
+                continue;
+            }
+            if (isOneTimeSubscription(parsed)) {
+                const oneTimeDate = getOneTimeScheduledDate(parsed, row.start_date);
+                if (oneTimeDate && targetDate !== oneTimeDate && !isVisitRecordedForDate(v)) {
+                    continue;
+                }
+            }
 
             if (v) {
                 const actualProv = v.actual_provider_id || v.alternative_user_id || v.proposed_provider_id;
@@ -450,7 +488,7 @@ async function getPrioritizedVisits(pool, providerUserId, targetDate, providerId
                 const selectedDates = parsed.selected_dates || [];
                 for (const d of selectedDates) {
                     const dateVal = typeof d === "string" ? d : d.date;
-                    if (dateVal === targetDate) {
+                    if (dateVal === targetDate && (isExtraDateAccepted(d, row.status) || isVisitRecordedForDate(v))) {
                         let extraQty = quantity;
                         if (typeof d === "object" && d.quantity) {
                             extraQty = `${d.quantity} ${row.subservice_unit || row.price_unit || ""}`.trim();
@@ -581,15 +619,33 @@ async function getPrioritizedVisits(pool, providerUserId, targetDate, providerId
                     distanceDisplayStr = "Delivery address not configured by resident";
                 }
 
+                const altInfo = resolveAlternateAssignmentForDate(
+                    parsed,
+                    targetDate,
+                    row.resident_id,
+                    row.provider_user_id
+                );
+                const displayClientName = (altInfo.has_alternate_recipient && altInfo.alternate_recipient_name)
+                    ? altInfo.alternate_recipient_name
+                    : row.resident_name;
+                const displayDestinationAddress = (altInfo.has_alternate_recipient && altInfo.alternate_delivery_address)
+                    ? altInfo.alternate_delivery_address
+                    : destinationAddress;
+
                 visits.push({
                     visit_id: row.request_id,
                     request_id: row.request_id,
                     resident_id: row.resident_id,
-                    client_name: row.resident_name,
-                    visitor_name: row.resident_name,
+                    client_name: displayClientName,
+                    visitor_name: displayClientName,
                     resident_name: row.resident_name,
+                    is_alternative_shared: Boolean(altInfo.has_alternate_recipient || altInfo.is_resident_shared_away),
+                    shared_recipient_user_id: altInfo.alternate_recipient_user_id || altInfo.alternate_provider_user_id || null,
+                    shared_recipient_name: altInfo.alternate_recipient_name || altInfo.alternate_provider_name || null,
                     resident_image: row.resident_image || null,
                     provider_image: row.provider_image || null,
+                    attendance_id: attendanceByReqId.get(row.request_id)?.attendance_id || null,
+                    my_rating: attendanceByReqId.get(row.request_id)?.my_rating || null,
                     attendance_status: attendanceByReqId.get(row.request_id)?.attendance_status || (isCompleted ? "Awaiting Resident" : "Scheduled"),
                     provider_confirmed: attendanceByReqId.get(row.request_id)?.provider_confirmed ?? isCompleted,
                     resident_confirmed: attendanceByReqId.get(row.request_id)?.resident_confirmed ?? null,
@@ -632,7 +688,7 @@ async function getPrioritizedVisits(pool, providerUserId, targetDate, providerId
                         latitude: parseFloat(row.resident_lat),
                         longitude: parseFloat(row.resident_lon)
                     } : null,
-                    destination_address: destinationAddress,
+                    destination_address: displayDestinationAddress,
                     distance_km: distanceKm,
                     distance_display: distanceDisplayStr,
                     resident_message: (v && v.resident_message) ? v.resident_message : null
@@ -720,6 +776,8 @@ async function getPrioritizedVisits(pool, providerUserId, targetDate, providerId
             resident_name: row.resident_name,
             resident_image: row.resident_image || null,
             provider_image: row.provider_image || null,
+            attendance_id: attendanceByReqId.get(row.request_id)?.attendance_id || null,
+            my_rating: attendanceByReqId.get(row.request_id)?.my_rating || null,
             attendance_status: attendanceByReqId.get(row.request_id)?.attendance_status || (isCompleted ? "Awaiting Resident" : "Scheduled"),
             provider_confirmed: attendanceByReqId.get(row.request_id)?.provider_confirmed ?? isCompleted,
             resident_confirmed: attendanceByReqId.get(row.request_id)?.resident_confirmed ?? null,
@@ -957,6 +1015,7 @@ async function getProviderVisitHistory(pool, providerUserId, category = "all", f
                 sp.provider_id AS resolved_sp_provider_id,
                 sp.user_id AS provider_user_id,
                 sp.service_radius_km,
+                sp.is_active AS sp_is_active,
                 u_prov.user_name AS provider_name,
                 u_prov.user_image AS provider_image,
 
@@ -968,7 +1027,8 @@ async function getProviderVisitHistory(pool, providerUserId, category = "all", f
                 SELECT TOP 1
                     sp.provider_id,
                     sp.user_id,
-                    sp.service_radius_km
+                    sp.service_radius_km,
+                    sp.is_active
                 FROM ServiceProviders sp
                 WHERE sp.provider_id = sr.provider_id
                    OR (sp.user_id = sr.provider_id AND sp.subservice_id = sr.sub_service_id)
@@ -1028,16 +1088,45 @@ async function getProviderVisitHistory(pool, providerUserId, category = "all", f
     if (rows.length > 0) {
         const reqIds = rows.map((r) => r.request_id).filter(Boolean);
         if (reqIds.length > 0) {
+            await ensureRatingsSchema(pool);
             const attRes = await pool.request()
                 .input("ddate", sql.Date, targetDate)
+                .input("prov_uid", sql.Int, providerUserId)
                 .query(`
-                    SELECT *, DATEDIFF(second, SYSUTCDATETIME(), confirmation_deadline) AS seconds_remaining
-                    FROM DeliveryAttendances
-                    WHERE delivery_date = @ddate
-                      AND request_id IN (${reqIds.join(",")})
+                    SELECT
+                        da.*,
+                        DATEDIFF(second, SYSUTCDATETIME(), da.confirmation_deadline) AS seconds_remaining,
+                        dr.rating_id AS my_rating_id,
+                        dr.stars AS my_rating_stars,
+                        dr.comment AS my_rating_comment,
+                        dr.created_at AS my_rating_created_at,
+                        dr.updated_at AS my_rating_updated_at
+                    FROM DeliveryAttendances da
+                    LEFT JOIN DeliveryRatings dr
+                        ON da.attendance_id = dr.attendance_id
+                       AND dr.rater_user_id = @prov_uid
+                    WHERE da.delivery_date = @ddate
+                      AND da.request_id IN (${reqIds.join(",")})
                 `);
             for (const a of attRes.recordset) {
-                attendanceByReqId.set(a.request_id, formatAttendanceRow(a));
+                const formattedAtt = formatAttendanceRow(a);
+                formattedAtt.my_rating = a.my_rating_id
+                    ? formatRatingRow({
+                        rating_id: a.my_rating_id,
+                        attendance_id: a.attendance_id,
+                        request_id: a.request_id,
+                        rater_user_id: providerUserId,
+                        ratee_user_id: a.resident_id,
+                        rater_role: "PROVIDER",
+                        service_name: a.service_name,
+                        delivery_date: a.delivery_date,
+                        stars: a.my_rating_stars,
+                        comment: a.my_rating_comment,
+                        created_at: a.my_rating_created_at,
+                        updated_at: a.my_rating_updated_at,
+                    })
+                    : null;
+                attendanceByReqId.set(a.request_id, formattedAtt);
             }
         }
     }
@@ -1074,6 +1163,15 @@ async function getProviderVisitHistory(pool, providerUserId, category = "all", f
             v = visitStatuses[dateStr] || null;
             if (shouldSkipDeliveryForLifecycle(parsed, dateStr, v, activePausesMap.get(row.request_id))) {
                 return null;
+            }
+            if ((row.sp_is_active === false || row.sp_is_active === 0) && !isVisitRecordedForDate(v)) {
+                return null;
+            }
+            if (isOneTimeSubscription(parsed)) {
+                const oneTimeDate = getOneTimeScheduledDate(parsed, row.start_date);
+                if (oneTimeDate && dateStr !== oneTimeDate && !isVisitRecordedForDate(v)) {
+                    return null;
+                }
             }
             if (v) {
                 const actualProv = v.actual_provider_id || v.alternative_user_id || v.proposed_provider_id;
@@ -1171,6 +1269,9 @@ async function getProviderVisitHistory(pool, providerUserId, category = "all", f
             resident_name: row.resident_name,
             resident_image: row.resident_image || null,
             provider_image: row.provider_image || null,
+            attendance_id: attendanceByReqId.get(row.request_id)?.attendance_id || null,
+            my_rating: attendanceByReqId.get(row.request_id)?.my_rating || null,
+            attendance_status: attendanceByReqId.get(row.request_id)?.attendance_status || (isCompleted ? "Awaiting Resident" : "Scheduled"),
             house_name: houseTitle,
             area: row.resident_area || null,
             city: row.resident_city || null,
@@ -1225,10 +1326,12 @@ async function getProviderVisitHistory(pool, providerUserId, category = "all", f
 
         if (parsed && parsed.request_kind === "Extra") {
             const selectedDates = parsed.selected_dates || [];
+            const visitStatusesMap = (parsed.visit_statuses && typeof parsed.visit_statuses === "object") ? parsed.visit_statuses : {};
             for (const d of selectedDates) {
                 const dateVal = typeof d === "string" ? d : d.date;
                 if (!dateVal) continue;
                 if (filterDate && dateVal !== filterDate) continue;
+                if (!isExtraDateAccepted(d, row.status) && !isVisitRecordedForDate(visitStatusesMap[dateVal])) continue;
 
                 let qty = "1 " + (row.subservice_unit || row.price_unit || "Unit");
                 if (typeof d === "object" && d.quantity) {
@@ -1433,6 +1536,7 @@ async function getProviderWeeklyOverview(pool, resolvedUserId, resolvedProviderI
             addr_res.city AS resident_city,
 
             sp.provider_id AS resolved_sp_provider_id,
+            sp.is_active AS sp_is_active,
             u_prov.user_name AS provider_name,
             u_prov.user_image AS provider_image
 
@@ -1440,7 +1544,8 @@ async function getProviderWeeklyOverview(pool, resolvedUserId, resolvedProviderI
         OUTER APPLY (
             SELECT TOP 1
                 sp.provider_id,
-                sp.user_id
+                sp.user_id,
+                sp.is_active
             FROM ServiceProviders sp
             WHERE sp.provider_id = sr.provider_id
                OR (sp.user_id = sr.provider_id AND sp.subservice_id = sr.sub_service_id)
@@ -1503,7 +1608,16 @@ async function getProviderWeeklyOverview(pool, resolvedUserId, resolvedProviderI
         }
 
         const lc = getLifecycleInfo(row.selected_days);
-        if (lc.is_paused || lc.is_ended) {
+        let parsedForOneTime = null;
+        try {
+            if (row.selected_days && (row.selected_days.startsWith("{") || row.selected_days.startsWith("["))) {
+                parsedForOneTime = JSON.parse(row.selected_days);
+            }
+        } catch (_) {
+            parsedForOneTime = null;
+        }
+        const oneTimeExpired = isOneTimeExpired(parsedForOneTime, row.start_date, getAppTodayDateString());
+        if (lc.is_paused || lc.is_ended || oneTimeExpired || row.sp_is_active === false || row.sp_is_active === 0) {
             blockedParentIds.add(row.request_id);
             continue;
         }
@@ -1623,9 +1737,12 @@ async function getProviderWeeklyOverview(pool, resolvedUserId, resolvedProviderI
 
         const extraDays = [];
         let extraQty = "1 " + (row.subservice_unit || row.price_unit || "Unit");
+        let hasSelectedDatesArray = false;
 
         if (parsed && Array.isArray(parsed.selected_dates) && parsed.selected_dates.length > 0) {
+            hasSelectedDatesArray = true;
             for (const d of parsed.selected_dates) {
+                if (!isExtraDateAccepted(d, row.status)) continue;
                 const dateVal = typeof d === "string" ? d : d.date;
                 if (dateVal) {
                     const dayName = getDayName(dateVal);
@@ -1637,6 +1754,10 @@ async function getProviderWeeklyOverview(pool, resolvedUserId, resolvedProviderI
                     extraQty = `${d.quantity} ${row.subservice_unit || row.price_unit || ""}`.trim();
                 }
             }
+        }
+
+        if (hasSelectedDatesArray && extraDays.length === 0) {
+            continue;
         }
 
         // If Extra item inherits parent subscription's days
@@ -1701,11 +1822,16 @@ const getTodayVisitsHandler = async (req, res) => {
             identity.provider_id
         );
 
+        const activeVisitsCount = visits.filter(
+            (v) => !v.is_completed && v.status !== "Cancelled"
+        ).length;
+
         return res.status(200).json({
             success: true,
             service_date: targetDate,
             weekday: weekday || getDayName(targetDate),
             total_count: visits.length,
+            active_visits_count: activeVisitsCount,
             shifts: shifts,
             provider: {
                 user_id: identity.user_id,
@@ -1862,7 +1988,7 @@ router.post("/requests/:requestId/dates/:date/status", async (req, res) => {
             });
         }
 
-        const allowedStatuses = ["In Progress", "Arrived", "Completed", "Unable", "Pending"];
+        const allowedStatuses = ["In Progress", "Arrived", "Received", "Completed", "Unable", "Pending"];
         if (!allowedStatuses.includes(status)) {
             return res.status(400).json({
                 success: false,
@@ -1990,6 +2116,28 @@ router.post("/requests/:requestId/dates/:date/status", async (req, res) => {
         const currentVisit = scheduleData.visit_statuses[dateStr] || {};
         const currentStatus = currentVisit.status || "Pending";
 
+        if (status === "Completed") {
+            const effectiveProvId = provUserId || serviceRequest.provider_user_id;
+            const markRes = await markProviderCompleted(pool, {
+                requestId,
+                deliveryDate: dateStr,
+                providerUserId: effectiveProvId,
+                reason: reason || null,
+            });
+            if (!markRes.ok) {
+                return res.status(markRes.statusCode || 400).json({
+                    success: false,
+                    message: markRes.message || "Failed to mark visit as Completed.",
+                });
+            }
+            return res.status(200).json({
+                success: true,
+                message: markRes.message || "Visit marked as Completed successfully.",
+                status: "Completed",
+                attendance: markRes.attendance || null,
+            });
+        }
+
         if (status === "In Progress") {
             // Duplicate start visit check (idempotent 200 without creating duplicate notifications)
             if (currentStatus === "In Progress") {
@@ -2034,6 +2182,9 @@ router.post("/requests/:requestId/dates/:date/status", async (req, res) => {
             scheduleData.visit_statuses[dateStr].started_at = scheduleData.visit_statuses[dateStr].started_at || new Date().toISOString();
         } else if (status === "Arrived") {
             scheduleData.visit_statuses[dateStr].arrived_at = scheduleData.visit_statuses[dateStr].arrived_at || new Date().toISOString();
+        } else if (status === "Received") {
+            scheduleData.visit_statuses[dateStr].received_at = scheduleData.visit_statuses[dateStr].received_at || new Date().toISOString();
+            scheduleData.visit_statuses[dateStr].received_by_user_id = provUserId || serviceRequest.provider_user_id;
         } else if (status === "Completed") {
             scheduleData.visit_statuses[dateStr].completed_at = scheduleData.visit_statuses[dateStr].completed_at || new Date().toISOString();
         }
@@ -2063,6 +2214,10 @@ router.post("/requests/:requestId/dates/:date/status", async (req, res) => {
             notifTitle = "Provider Arrived";
             notifMsg = `Your Provider has arrived for your ${serviceRequest.service_name} delivery.`;
             notifType = "ServiceArrived";
+        } else if (status === "Received") {
+            notifTitle = "Delivery Received by Alternate Provider";
+            notifMsg = "Your Alternate Provider has received your service delivery.";
+            notifType = "ServiceArrived";
         } else if (status === "Completed") {
             notifTitle = "Delivery Completed";
             notifMsg = `Today's ${serviceRequest.service_name} delivery is complete.`;
@@ -2073,33 +2228,52 @@ router.post("/requests/:requestId/dates/:date/status", async (req, res) => {
             notifType = "ServiceUnable";
         }
 
-        const dupNotifCheck = await pool.request()
-            .input("user_id", sql.Int, serviceRequest.resident_id)
-            .input("request_id", sql.Int, requestId)
-            .input("service_date", sql.Date, dateStr)
-            .input("notification_type", sql.NVarChar(50), notifType)
-            .query(`
-                SELECT TOP 1 notification_id
-                FROM Notifications
-                WHERE user_id = @user_id
-                  AND request_id = @request_id
-                  AND service_date = @service_date
-                  AND notification_type = @notification_type
-            `);
+        const altInfo = resolveAlternateAssignmentForDate(
+            scheduleData,
+            dateStr,
+            serviceRequest.resident_id,
+            serviceRequest.provider_user_id
+        );
+        let notifRecipientId = serviceRequest.resident_id;
+        if (status === "Received") {
+            notifRecipientId = serviceRequest.resident_id;
+        } else if (altInfo.has_alternate_recipient && altInfo.alternate_recipient_user_id) {
+            notifRecipientId = altInfo.alternate_recipient_user_id;
+        } else if (altInfo.is_resident_shared_away) {
+            notifRecipientId = (altInfo.alternate_provider_user_id && altInfo.alternate_provider_user_id !== provUserId)
+                ? altInfo.alternate_provider_user_id
+                : null;
+        }
 
-        if (dupNotifCheck.recordset.length === 0) {
-            await pool.request()
-                .input("user_id", sql.Int, serviceRequest.resident_id)
+        if (notifRecipientId) {
+            const dupNotifCheck = await pool.request()
+                .input("user_id", sql.Int, notifRecipientId)
                 .input("request_id", sql.Int, requestId)
-                .input("notification_type", sql.NVarChar(50), notifType)
-                .input("title", sql.NVarChar(200), notifTitle)
-                .input("message", sql.NVarChar(sql.MAX), notifMsg)
                 .input("service_date", sql.Date, dateStr)
-                .input("sender_user_id", sql.Int, provider_user_id || serviceRequest.provider_user_id)
+                .input("notification_type", sql.NVarChar(50), notifType)
                 .query(`
-                    INSERT INTO Notifications (user_id, request_id, notification_type, title, message, is_read, created_at, service_date, sender_user_id)
-                    VALUES (@user_id, @request_id, @notification_type, @title, @message, 0, SYSDATETIME(), @service_date, @sender_user_id)
+                    SELECT TOP 1 notification_id
+                    FROM Notifications
+                    WHERE user_id = @user_id
+                      AND request_id = @request_id
+                      AND service_date = @service_date
+                      AND notification_type = @notification_type
                 `);
+
+            if (dupNotifCheck.recordset.length === 0) {
+                await pool.request()
+                    .input("user_id", sql.Int, notifRecipientId)
+                    .input("request_id", sql.Int, requestId)
+                    .input("notification_type", sql.NVarChar(50), notifType)
+                    .input("title", sql.NVarChar(200), notifTitle)
+                    .input("message", sql.NVarChar(sql.MAX), notifMsg)
+                    .input("service_date", sql.Date, dateStr)
+                    .input("sender_user_id", sql.Int, provider_user_id || serviceRequest.provider_user_id)
+                    .query(`
+                        INSERT INTO Notifications (user_id, request_id, notification_type, title, message, is_read, created_at, service_date, sender_user_id)
+                        VALUES (@user_id, @request_id, @notification_type, @title, @message, 0, SYSDATETIME(), @service_date, @sender_user_id)
+                    `);
+            }
         }
 
         return res.status(200).json({
@@ -2226,34 +2400,51 @@ router.post("/requests/:requestId/dates/:date/arrive", async (req, res) => {
                 WHERE request_id = @request_id
             `);
 
-        // Notify Resident: "Your Provider has arrived for your [service name] delivery."
-        const dupArrivalNotif = await pool.request()
-            .input("user_id", sql.Int, serviceRequest.resident_id)
-            .input("request_id", sql.Int, requestId)
-            .input("service_date", sql.Date, dateStr)
-            .input("notification_type", sql.NVarChar(50), "ServiceArrived")
-            .query(`
-                SELECT TOP 1 notification_id
-                FROM Notifications
-                WHERE user_id = @user_id
-                  AND request_id = @request_id
-                  AND service_date = @service_date
-                  AND notification_type = @notification_type
-            `);
+        // Notify effective recipient (Alternate Friend/Provider if shared, else original Resident)
+        const altArriveInfo = resolveAlternateAssignmentForDate(
+            scheduleData,
+            dateStr,
+            serviceRequest.resident_id,
+            serviceRequest.provider_user_id
+        );
+        let arriveNotifRecipientId = serviceRequest.resident_id;
+        if (altArriveInfo.has_alternate_recipient && altArriveInfo.alternate_recipient_user_id) {
+            arriveNotifRecipientId = altArriveInfo.alternate_recipient_user_id;
+        } else if (altArriveInfo.is_resident_shared_away) {
+            arriveNotifRecipientId = (altArriveInfo.alternate_provider_user_id && altArriveInfo.alternate_provider_user_id !== provUserId)
+                ? altArriveInfo.alternate_provider_user_id
+                : null;
+        }
 
-        if (dupArrivalNotif.recordset.length === 0) {
-            await pool.request()
-                .input("user_id", sql.Int, serviceRequest.resident_id)
+        if (arriveNotifRecipientId) {
+            const dupArrivalNotif = await pool.request()
+                .input("user_id", sql.Int, arriveNotifRecipientId)
                 .input("request_id", sql.Int, requestId)
-                .input("notification_type", sql.NVarChar(50), "ServiceArrived")
-                .input("title", sql.NVarChar(200), "Provider Arrived")
-                .input("message", sql.NVarChar(sql.MAX), `Your Provider has arrived for your ${serviceRequest.service_name} delivery.`)
                 .input("service_date", sql.Date, dateStr)
-                .input("sender_user_id", sql.Int, provUserId)
+                .input("notification_type", sql.NVarChar(50), "ServiceArrived")
                 .query(`
-                    INSERT INTO Notifications (user_id, request_id, notification_type, title, message, is_read, created_at, service_date, sender_user_id)
-                    VALUES (@user_id, @request_id, @notification_type, @title, @message, 0, SYSDATETIME(), @service_date, @sender_user_id)
+                    SELECT TOP 1 notification_id
+                    FROM Notifications
+                    WHERE user_id = @user_id
+                      AND request_id = @request_id
+                      AND service_date = @service_date
+                      AND notification_type = @notification_type
                 `);
+
+            if (dupArrivalNotif.recordset.length === 0) {
+                await pool.request()
+                    .input("user_id", sql.Int, arriveNotifRecipientId)
+                    .input("request_id", sql.Int, requestId)
+                    .input("notification_type", sql.NVarChar(50), "ServiceArrived")
+                    .input("title", sql.NVarChar(200), "Provider Arrived")
+                    .input("message", sql.NVarChar(sql.MAX), `Your Provider has arrived for your ${serviceRequest.service_name} delivery.`)
+                    .input("service_date", sql.Date, dateStr)
+                    .input("sender_user_id", sql.Int, provUserId)
+                    .query(`
+                        INSERT INTO Notifications (user_id, request_id, notification_type, title, message, is_read, created_at, service_date, sender_user_id)
+                        VALUES (@user_id, @request_id, @notification_type, @title, @message, 0, SYSDATETIME(), @service_date, @sender_user_id)
+                    `);
+            }
         }
 
         return res.status(200).json({
@@ -2327,9 +2518,17 @@ router.post("/requests/:requestId/dates/:date/messages", async (req, res) => {
         }
         if (!scheduleData.visit_statuses) scheduleData.visit_statuses = {};
 
-        const isResident = (senderUserId === serviceRequest.resident_id);
+        const altMsgInfo = resolveAlternateAssignmentForDate(
+            scheduleData,
+            dateStr,
+            serviceRequest.resident_id,
+            serviceRequest.provider_user_id
+        );
+        const isResident = (senderUserId === serviceRequest.resident_id ||
+            (altMsgInfo.alternate_recipient_user_id && senderUserId === altMsgInfo.alternate_recipient_user_id));
         const isProvider = (senderUserId === serviceRequest.provider_user_id ||
-            scheduleData.visit_statuses[dateStr]?.actual_provider_id === senderUserId);
+            scheduleData.visit_statuses[dateStr]?.actual_provider_id === senderUserId ||
+            (altMsgInfo.alternate_provider_user_id && senderUserId === altMsgInfo.alternate_provider_user_id));
 
         if (!isResident && !isProvider) {
             return res.status(403).json({
@@ -2338,9 +2537,18 @@ router.post("/requests/:requestId/dates/:date/messages", async (req, res) => {
             });
         }
 
-        const receiverId = isResident
-            ? (scheduleData.visit_statuses[dateStr]?.actual_provider_id || serviceRequest.provider_user_id)
-            : serviceRequest.resident_id;
+        let receiverId;
+        if (isResident && !isProvider) {
+            receiverId = scheduleData.visit_statuses[dateStr]?.actual_provider_id ||
+                altMsgInfo.alternate_provider_user_id ||
+                serviceRequest.provider_user_id;
+        } else if (altMsgInfo.has_alternate_recipient && altMsgInfo.alternate_recipient_user_id) {
+            receiverId = altMsgInfo.alternate_recipient_user_id;
+        } else if (altMsgInfo.is_resident_shared_away && altMsgInfo.alternate_provider_user_id && altMsgInfo.alternate_provider_user_id !== senderUserId) {
+            receiverId = altMsgInfo.alternate_provider_user_id;
+        } else {
+            receiverId = serviceRequest.resident_id;
+        }
 
         // Save in VisitMessages table
         const msgInsert = await pool.request()
@@ -2355,8 +2563,8 @@ router.post("/requests/:requestId/dates/:date/messages", async (req, res) => {
                 VALUES (@request_id, @service_date, @sender_id, @receiver_id, @message_text, SYSDATETIME())
             `);
 
-        // If sent by Resident, also persist resident_message in visit status
-        if (isResident) {
+        // If sent by Resident/Alternate Receiver, persist resident_message and notify Provider
+        if (isResident && !isProvider) {
             scheduleData.visit_statuses[dateStr] = {
                 ...scheduleData.visit_statuses[dateStr],
                 resident_message: text,
@@ -2378,6 +2586,20 @@ router.post("/requests/:requestId/dates/:date/messages", async (req, res) => {
                 .input("request_id", sql.Int, requestId)
                 .input("notification_type", sql.NVarChar(50), "ResidentMessage")
                 .input("title", sql.NVarChar(200), `Delivery Instructions from ${serviceRequest.resident_name}`)
+                .input("message", sql.NVarChar(sql.MAX), text)
+                .input("service_date", sql.Date, dateStr)
+                .input("sender_user_id", sql.Int, senderUserId)
+                .query(`
+                    INSERT INTO Notifications (user_id, request_id, notification_type, title, message, is_read, created_at, service_date, sender_user_id)
+                    VALUES (@user_id, @request_id, @notification_type, @title, @message, 0, SYSDATETIME(), @service_date, @sender_user_id)
+                `);
+        } else if (isProvider && receiverId && !(altMsgInfo.is_resident_shared_away && receiverId === serviceRequest.resident_id)) {
+            // Notify Alternate Receiver / Resident when Provider sends a message
+            await pool.request()
+                .input("user_id", sql.Int, receiverId)
+                .input("request_id", sql.Int, requestId)
+                .input("notification_type", sql.NVarChar(50), "ResidentMessage")
+                .input("title", sql.NVarChar(200), `Delivery Message from ${serviceRequest.provider_name}`)
                 .input("message", sql.NVarChar(sql.MAX), text)
                 .input("service_date", sql.Date, dateStr)
                 .input("sender_user_id", sql.Int, senderUserId)
@@ -2435,12 +2657,20 @@ router.get("/requests/:requestId/dates/:date/messages", async (req, res) => {
             if (authCheck.recordset.length > 0) {
                 const r = authCheck.recordset[0];
                 let actualProvId = null;
+                let altGetInfo = { alternate_recipient_user_id: null, alternate_provider_user_id: null };
                 try {
                     const parsed = JSON.parse(r.selected_days);
                     actualProvId = parsed.visit_statuses?.[dateStr]?.actual_provider_id;
+                    altGetInfo = resolveAlternateAssignmentForDate(parsed, dateStr, r.resident_id, r.provider_user_id);
                 } catch (e) { }
 
-                if (userId !== r.resident_id && userId !== r.provider_user_id && userId !== actualProvId) {
+                if (
+                    userId !== r.resident_id &&
+                    userId !== r.provider_user_id &&
+                    userId !== actualProvId &&
+                    userId !== altGetInfo.alternate_recipient_user_id &&
+                    userId !== altGetInfo.alternate_provider_user_id
+                ) {
                     return res.status(403).json({
                         success: false,
                         message: "Unauthorized to access messages for this visit."
